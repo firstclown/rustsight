@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# Create a GitHub release for rustsight with the gh CLI (RS-12 release
+# hygiene; the manual counterpart to the eventual upload-on-tag CI job).
+#
+# Usage:
+#   scripts/release v0.1.0                    # gates -> build -> tag -> release
+#   scripts/release v0.1.0 --cpu              # CPU-only reranker binary
+#   scripts/release v0.1.0 --skip-gates       # skip fmt/clippy/test — only use
+#                                             # when you just ran them on this
+#                                             # exact tree
+#   scripts/release v0.1.0 --notes-file=F.md  # curated notes (default:
+#                                             # --generate-notes)
+#   scripts/release v0.1.0 --draft            # create a draft release to review
+#   scripts/release v0.1.0 --dry-run          # preflight + plan, no side effects
+#
+# Stages:
+#   1. preflight: clean tree, HEAD pushed to its upstream, gh authenticated,
+#      requested version == workspace version in Cargo.toml
+#   2. gates:     cargo fmt --check; clippy -D warnings; cargo test (offline)
+#   3. build:     scripts/build-release — CUDA reranker by default (the binary
+#                 falls back to CPU automatically on hosts without an NVIDIA
+#                 stack), --cpu for CPU-only
+#   4. package:   dist/rustsight-<ver>-<arch>-unknown-linux-gnu.tar.gz (binary
+#                 + LICENSE + NOTICE + README.md + docs/reference.md) plus a
+#                 .sha256 sidecar
+#   5. tag:       annotated v<ver> on HEAD, pushed; an existing tag on HEAD is
+#                 reused, one pointing elsewhere is an error
+#   6. release:   gh release create with the tarball + checksum attached
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+export PATH="$HOME/.cargo/bin:$PATH"
+
+say() { printf '==> %s\n' "$*"; }
+die() { printf 'release: %s\n' "$*" >&2; exit 1; }
+
+VERSION=""
+CPU=0
+SKIP_GATES=0
+NOTES_FILE=""
+DRAFT=0
+DRY_RUN=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --cpu) CPU=1; shift ;;
+        --skip-gates) SKIP_GATES=1; shift ;;
+        --draft) DRAFT=1; shift ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        --notes-file) [[ $# -ge 2 ]] || die "--notes-file needs a value"; NOTES_FILE="$2"; shift 2 ;;
+        --notes-file=*) NOTES_FILE="${1#--notes-file=}"; shift ;;
+        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+        -*) die "unknown flag: $1" ;;
+        *) [[ -z "$VERSION" ]] || die "unexpected extra argument: $1"
+           VERSION="$1"; shift ;;
+    esac
+done
+
+[[ -n "$VERSION" ]] || die "usage: scripts/release <version> [--cpu] [--skip-gates] [--notes-file=FILE] [--draft] [--dry-run]"
+VERSION="${VERSION#v}"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "bad version '$VERSION' (expected vX.Y.Z)"
+TAG="v$VERSION"
+BUILD_LABEL="CUDA reranker (auto-falls back to CPU)"
+if (( CPU )); then BUILD_LABEL="CPU-only reranker"; fi
+
+say "preflight for $TAG"
+
+CARGO_VER="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+[[ "$CARGO_VER" == "$VERSION" ]] || die "workspace version is $CARGO_VER but release is $VERSION — update Cargo.toml first"
+
+[[ "$(uname -s)" == "Linux" ]] || die "this flow packages Linux binaries (uname -s: $(uname -s))"
+
+git diff --quiet || die "uncommitted changes in the working tree — commit or stash first"
+git diff --cached --quiet || die "staged changes — commit or stash first"
+UPSTREAM="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)" \
+    || die "no upstream branch configured for the current branch"
+[[ "$(git rev-parse HEAD)" == "$(git rev-parse "$UPSTREAM")" ]] \
+    || die "HEAD is not pushed to $UPSTREAM — git push first"
+
+command -v gh >/dev/null 2>&1 || die "gh CLI not found (https://cli.github.com)"
+gh auth status -h github.com >/dev/null 2>&1 \
+    || die "gh is not authenticated to github.com — run: gh auth login"
+REPO="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
+say "repo: $REPO ($UPSTREAM at $(git rev-parse --short HEAD))"
+
+if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+    die "release $TAG already exists: https://github.com/$REPO/releases/tag/$TAG \
+(gh release upload can add missing assets)"
+fi
+
+if (( DRY_RUN )); then
+    say "dry run: skipping gates, build, tag, and release"
+elif (( SKIP_GATES )); then
+    say "skipping gates (--skip-gates — make sure they ran on this exact tree)"
+else
+    say "gates: fmt --check, clippy -D warnings, cargo test"
+    cargo fmt --check
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo test
+fi
+
+ARCH="$(uname -m)"
+NAME="rustsight-${VERSION}-${ARCH}-unknown-linux-gnu"
+ASSET="dist/${NAME}.tar.gz"
+CHECKSUM="dist/${NAME}.tar.gz.sha256"
+
+if (( DRY_RUN )); then
+    say "dry run — plan:"
+    echo "  build:    scripts/build-release$(if (( CPU )); then printf ' --cpu'; fi) ($BUILD_LABEL)"
+    echo "  package:  $ASSET + $CHECKSUM (binary, LICENSE, NOTICE, README.md, docs/reference.md)"
+    echo "  tag:      $TAG (annotated, pushed)"
+    echo "  release:  gh release create $TAG --title 'rustsight $TAG' --verify-tag --latest$( \
+        if [[ -n "$NOTES_FILE" ]]; then printf ' --notes-file %s' "$NOTES_FILE"; else printf ' --generate-notes'; fi)$( \
+        if (( DRAFT )); then printf ' --draft'; fi) $ASSET $CHECKSUM"
+    exit 0
+fi
+
+say "building release binary ($BUILD_LABEL)"
+if (( CPU )); then
+    scripts/build-release --cpu
+else
+    scripts/build-release
+fi
+
+BIN_VER="$(target/release/rustsight --version)"
+[[ "$BIN_VER" == *"$VERSION"* ]] || die "binary reports '$BIN_VER', expected $VERSION"
+say "binary: $BIN_VER"
+
+say "packaging $ASSET"
+rm -rf dist/stage
+STAGE="dist/stage/$NAME"
+mkdir -p "$STAGE/docs"
+cp target/release/rustsight "$STAGE/"
+cp LICENSE NOTICE README.md "$STAGE/"
+cp docs/reference.md "$STAGE/docs/"
+tar -czf "$ASSET" -C dist/stage "$NAME"
+( cd dist && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256" )
+say "asset: $(du -h "$ASSET" | cut -f1) $ASSET"
+
+if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+    TAGGED="$(git rev-parse "$TAG^{commit}")"
+    [[ "$TAGGED" == "$(git rev-parse HEAD)" ]] \
+        || die "tag $TAG exists but points at ${TAGGED:0:8}, not HEAD — delete it or bump the version"
+    say "reusing existing tag $TAG (on HEAD)"
+else
+    say "tagging HEAD as $TAG"
+    git tag -a "$TAG" -m "rustsight $TAG"
+fi
+git push origin "refs/tags/$TAG"
+
+NOTES_ARGS=()
+if [[ -n "$NOTES_FILE" ]]; then
+    [[ -f "$NOTES_FILE" ]] || die "notes file not found: $NOTES_FILE"
+    NOTES_ARGS=(-F "$NOTES_FILE")
+else
+    NOTES_ARGS=(--generate-notes)
+fi
+DRAFT_ARGS=()
+if (( DRAFT )); then DRAFT_ARGS=(--draft); fi
+
+say "creating GitHub release $TAG"
+gh release create "$TAG" \
+    --repo "$REPO" \
+    --title "rustsight $TAG" \
+    --verify-tag \
+    --latest \
+    "${NOTES_ARGS[@]}" \
+    "${DRAFT_ARGS[@]}" \
+    "$ASSET" "$CHECKSUM"

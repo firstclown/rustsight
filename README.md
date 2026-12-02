@@ -98,7 +98,10 @@ LongMemEval run has been published yet.
 
 ## Quick start
 
-Build from source with a recent stable Rust toolchain:
+Grab a prebuilt Linux x86-64 binary from the
+[releases page](https://github.com/firstclown/rustsight/releases) — it ships
+with the local reranker (CUDA when an NVIDIA stack is present, CPU
+otherwise) — or build from source with a recent stable Rust toolchain:
 
 ```bash
 git clone https://github.com/firstclown/rustsight.git

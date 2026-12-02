@@ -846,6 +846,10 @@ Small quality items that keep getting deferred; do them opportunistically.
 - **CI (S):** GitHub Actions: `cargo fmt --check`, `cargo clippy
   --workspace --all-targets -- -D warnings`, `cargo test` on
   ubuntu/macOS/windows; release build artifact upload on tags.
+- **Release flow (done):** `scripts/release vX.Y.Z` — the manual gh-based
+  flow (gates -> build-release -> Linux tarball + sha256 -> annotated tag ->
+  `gh release create`). The CI job above would automate these same steps on
+  tag push; until then releases are cut by running the script.
 - **Publish prep (S):** crate metadata/descriptions (mostly present), `cargo
   package` dry-run for `rustsight-core`, doc examples on `Engine` methods.
 

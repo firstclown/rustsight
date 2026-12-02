@@ -14,13 +14,18 @@ for a desktop harness. From-scratch Rust reimplementation of the architecture in
 
 ```bash
 cargo build                              # debug build (workspace)
-scripts/build-release                    # release binary WITH the local ONNX
-                                         # reranker (CUDA; --cpu for CPU-only)
-                                         # — parity/benchmark runs need this.
-                                         # A plain `cargo build --release`
-                                         # overwrites the binary WITHOUT the
-                                         # reranker feature and it refuses to
-                                         # start under RUSTSIGHT_RERANK=local
+scripts/build-release                 # release binary WITH the local ONNX
+                                       # reranker (CUDA; --cpu for CPU-only)
+                                       # — parity/benchmark runs need this.
+                                       # A plain `cargo build --release`
+                                       # overwrites the binary WITHOUT the
+                                       # reranker feature and it refuses to
+                                       # start under RUSTSIGHT_RERANK=local
+scripts/release v0.1.0                # gh-based release flow (RS-12): gates
+                                       # -> build-release -> tarball -> tag
+                                       # -> GitHub release. Flags: --cpu,
+                                       # --skip-gates, --notes-file=FILE,
+                                       # --draft, --dry-run
 cargo test                               # all tests; fully offline, mock providers, no API key needed
 cargo test -p rustsight-storage --test engine_flow   # just the end-to-end integration suite
 cargo test -p rustsight-core --test upstream_prompt_parity   # upstream prompt parity suite (35 cases)
