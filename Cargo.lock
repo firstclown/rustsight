@@ -1863,7 +1863,7 @@ dependencies = [
 
 [[package]]
 name = "rustsight-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "rustsight-core",
@@ -1878,7 +1878,7 @@ dependencies = [
 
 [[package]]
 name = "rustsight-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1895,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "rustsight-providers"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "libloading",
@@ -1911,7 +1911,7 @@ dependencies = [
 
 [[package]]
 name = "rustsight-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1932,7 +1932,7 @@ dependencies = [
 
 [[package]]
 name = "rustsight-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "criterion",
