@@ -589,7 +589,12 @@ client). Facts for later tickets:
      tags are derived from evidence and consolidation runs per entity across
      tags.
   2. Local embeddings (upstream `embeddings.provider = local`,
-     bge-small-en-v1.5): rustsight needs an embeddings endpoint.
+      bge-small-en-v1.5): rustsight needs an embeddings endpoint.
+      **Done** — `RUSTSIGHT_EMBED=local` (alias
+      `HINDSIGHT_API_EMBEDDINGS_PROVIDER=local`) runs bge-small-en-v1.5
+      in-process through ONNX behind the `onnx-rerank` feature;
+      `tests/embed_parity.rs` holds it to cosine >= 0.999 against
+      sentence-transformers references.
   3. `usage` token counts, reflect `trace` (tool/LLM call log). Chunk
      storage is done; chunks are still split at 3000 tokens where upstream
      uses 3000 characters.

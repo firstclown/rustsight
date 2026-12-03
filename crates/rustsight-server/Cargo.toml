@@ -18,9 +18,10 @@ reqwest = { workspace = true }
 sha2 = { workspace = true }
 url = { workspace = true }
 futures = { workspace = true }
+# Build-time provider capability flags for `GET /version` (LOCAL_EMBEDDINGS)
+rustsight-providers = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
-rustsight-providers = { workspace = true }
 rustsight-storage = { workspace = true }
 tower = { workspace = true }

@@ -210,7 +210,17 @@ pub struct OpenAiEmbed {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    /// Vector width reported by [`EmbedProvider::dim`]: seeded with the
+    /// configured model's expected width and corrected to the first
+    /// response's actual width.
     pub dim_cache: Mutex<usize>,
+}
+
+/// The vector width to cache after a response: the first vector's width
+/// (one model always returns the same width), or `None` for an empty
+/// response so the previous value stays.
+fn observed_dim(out: &[Vec<f32>]) -> Option<usize> {
+    out.first().map(Vec::len)
 }
 
 #[derive(serde::Deserialize)]
@@ -258,8 +268,9 @@ impl EmbedProvider for OpenAiEmbed {
             .into_iter()
             .map(|i| i.embedding.into_iter().map(|x| x as f32).collect())
             .collect();
-        let n = out.len();
-        *self.dim_cache.lock().unwrap() = n.max(1);
+        if let Some(width) = observed_dim(&out) {
+            *self.dim_cache.lock().unwrap() = width;
+        }
         Ok(out)
     }
 
@@ -437,5 +448,14 @@ mod tests {
             "error decoding response body: request or response body error: operation timed out"
         );
         assert_eq!(error_chain(&Nest("flat", None)), "flat");
+    }
+
+    /// `dim()` must report the vector width, never the batch size (it once
+    /// cached `out.len()`, so a 3-text batch made it claim 3).
+    #[test]
+    fn observed_dim_is_the_vector_width_not_the_batch_size() {
+        assert_eq!(observed_dim(&[]), None);
+        let batch = vec![vec![0.0; 384]; 3];
+        assert_eq!(observed_dim(&batch), Some(384));
     }
 }

@@ -303,6 +303,16 @@ Env vars, read in `crates/rustsight-providers/src/env.rs`:
   wins) so a Hindsight supervisor's environment works unchanged.
 - `RUSTSIGHT_EMBED_BASE_URL`/`RUSTSIGHT_EMBED_API_KEY`/`RUSTSIGHT_EMBED_MODEL`
   (default to the LLM values / `text-embedding-3-small`)
+- `RUSTSIGHT_EMBED` (default `api`; `local` = in-process ONNX
+  bge-small-en-v1.5, 384-d — alias `HINDSIGHT_API_EMBEDDINGS_PROVIDER=local`;
+  needs the `onnx-rerank` feature, else startup fails) with
+  `RUSTSIGHT_EMBED_MODEL_REPO` (alias `HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL`),
+  `RUSTSIGHT_EMBED_MODEL_FILE`, `RUSTSIGHT_EMBED_MODEL_SHA256`,
+  `RUSTSIGHT_EMBED_DEVICE` (default `cpu`), `RUSTSIGHT_EMBED_BATCH` (32),
+  `RUSTSIGHT_EMBED_MAX_LEN` (512). CLS-pool + L2-normalize, matching
+  sentence-transformers; `crates/rustsight-providers/src/onnx_embed.rs`
+  (gated) + the pure math in `pooling.rs`. Parity suite:
+  `cargo test -p rustsight-providers --features onnx-rerank --test embed_parity -- --ignored`.
 - `RUSTSIGHT_HTTP_TIMEOUT_SECS` (default 300, clamped 5–3600; total wall for
   one provider HTTP round trip, connect through last body byte; invalid
   values fall back to default with a warning)

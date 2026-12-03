@@ -56,10 +56,13 @@ trait (`search_semantic`).
 
 ## Build
     cargo build                 # debug (workspace)
-    scripts/build-release       # release binary with the local ONNX reranker
-                                # (CUDA; --cpu for CPU-only) — required for
-                                # RUSTSIGHT_RERANK=local. A plain
-                                # `cargo build --release` omits the reranker.
+    scripts/build-release       # release binary with the local ONNX models
+                                 # (CUDA; --cpu for CPU-only) — required for
+                                 # RUSTSIGHT_RERANK=local and
+                                 # RUSTSIGHT_EMBED=local. A plain
+                                 # `cargo build --release` omits both;
+                                 # `GET /version` reports what a binary has
+                                 # (`features.local_embeddings`).
     cargo test
 
 ## Configuration (non-mock mode)
@@ -73,6 +76,22 @@ trait (`search_semantic`).
                               answer with a large one
     RUSTSIGHT_EMBED_BASE_URL  defaults to RUSTSIGHT_LLM_BASE_URL
     RUSTSIGHT_EMBED_MODEL     default text-embedding-3-small
+    RUSTSIGHT_EMBED           api (default) | local. `local` embeds in-process
+                               with bge-small-en-v1.5 (384-d) through ONNX —
+                               Hindsight's local provider — and ignores the
+                               two settings above. Alias (see below):
+                               HINDSIGHT_API_EMBEDDINGS_PROVIDER=local
+    RUSTSIGHT_EMBED_MODEL_REPO  default BAAI/bge-small-en-v1.5 (alias
+                               HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL); downloaded
+                               on first use into ~/.rustsight/models/
+    RUSTSIGHT_EMBED_MODEL_FILE  default onnx/model.onnx; file inside the repo
+    RUSTSIGHT_EMBED_MODEL_SHA256  optional; hex sha256 pin — a downloaded model
+                               file whose hash differs is refused
+    RUSTSIGHT_EMBED_DEVICE    cpu (default) | cuda | auto. CPU on purpose: tiny
+                               model, and the GPU belongs to the reranker
+    RUSTSIGHT_EMBED_BATCH     texts per ONNX run (default 32, range 1-256)
+    RUSTSIGHT_EMBED_MAX_LEN   truncation length in tokens (default 512, range
+                               16-8192); longer texts are cut, as in Hindsight
     RUSTSIGHT_HTTP_TIMEOUT_SECS  total wall for one provider HTTP round trip,
                               connect through last body byte (default 300,
                               clamped 5-3600). Transport-level failures
@@ -122,8 +141,10 @@ Every LLM setting above also answers to its `HINDSIGHT_API_*` name
 `HINDSIGHT_API_RETAIN_LLM_*`, `_REFLECT_LLM_*`, `_CONSOLIDATION_LLM_*`
 families), so a supervisor that launches `hindsight-api` with that
 environment can launch rustsight unchanged; the `RUSTSIGHT_*` name wins
-when both are set. Embeddings and reranking are *not* aliased — see the
-compatibility notes below.
+when both are set. Local embeddings have aliases too
+(`HINDSIGHT_API_EMBEDDINGS_PROVIDER=local`, `HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL`,
+see "Local embeddings" below); the endpoint settings and reranking are
+*not* aliased — see the compatibility notes below.
 
 ## Hindsight-compatible API (drop-in for Hindsight clients)
 `rustsight serve` also speaks the upstream `hindsight-api` wire protocol, so
@@ -222,9 +243,18 @@ Behavioral differences to know before swapping:
   (`observation_scopes` is ignored). Within one bank, an observation can
   therefore draw on facts from several tag scopes. Use one bank per
   tenant — as Hindsight's own guidance suggests — if tags separate users.
-- **Embeddings are API-only.** Hindsight's local embedding provider
-  (`HINDSIGHT_API_EMBEDDINGS_PROVIDER=local`) has no equivalent; set
-  `RUSTSIGHT_EMBED_*` to an OpenAI-compatible embeddings endpoint.
+- **Local embeddings need the `onnx-rerank` build.**
+  `HINDSIGHT_API_EMBEDDINGS_PROVIDER=local` (or `RUSTSIGHT_EMBED=local`)
+  runs bge-small-en-v1.5 in-process and honors
+  `HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL`; the vectors are bit-identical to
+  sentence-transformers' for the same input (see "Local embeddings" below —
+  including why Hindsight's stored *fact* vectors are not reusable). On a
+  binary without the feature it is a startup error, not a silent fallback
+  to the LLM endpoint.
+  Other Hindsight providers (`openai`, `tei`, `litellm`, ...) have no
+  equivalent: `openai` maps to the `RUSTSIGHT_EMBED_*` endpoint settings,
+  anything else stops startup instead of quietly embedding with the wrong
+  model.
 - **Reranker** is configured with `RUSTSIGHT_RERANK*` (see below), not
   `HINDSIGHT_API_RERANKER_*`.
 - **Storage is one SQLite file** (`RUSTSIGHT_DB`), not Postgres; existing
@@ -353,6 +383,56 @@ pipeline itself (four retrieval arms + fusion) stays in the milliseconds.
 Note the int8-on-CUDA trap: registering CUDA for the int8 model runs its
 quantized ops on CPU with device copies in between — measured *slower* than
 pure CPU, which is why device and model file are paired.
+
+### Local embeddings
+
+`RUSTSIGHT_EMBED=local` (alias `HINDSIGHT_API_EMBEDDINGS_PROVIDER=local`)
+replaces the OpenAI-compatible `/embeddings` endpoint with an in-process
+sentence embedder: `BAAI/bge-small-en-v1.5` (`onnx/model.onnx`, ~130 MB,
+384-d), the model Hindsight's `local` provider runs, so a swap keeps the
+same embedding space. It rides on the same `onnx-rerank` build feature and
+model cache as the reranker: downloaded from HuggingFace on first start
+into `~/.rustsight/models/BAAI--bge-small-en-v1.5/`, offline afterwards,
+`RUSTSIGHT_EMBED_MODEL_SHA256` pins the download. The vector width is
+derived from the model at startup (so a wrong file fails the start, not
+the first retain) and must be 32..=8192.
+
+How it embeds, matching sentence-transformers byte for byte in intent:
+texts are tokenized per batch (`RUSTSIGHT_EMBED_BATCH`, default 32),
+truncated at `RUSTSIGHT_EMBED_MAX_LEN` tokens including the special
+tokens (default 512), padded to the batch's longest member behind an
+attention mask, encoded, pooled at the CLS position and L2-normalized.
+No instruction prefix. The gated suite `cargo test -p
+rustsight-providers --features onnx-rerank --test embed_parity -- --ignored`
+holds the embedder to cosine ≥ 0.999 against sentence-transformers
+references (measured 1.000000 on every row, including a 512-token
+truncation case, on both CPU and CUDA), and `examples/embed_parity.rs`
+checks any JSONL of `{text, embedding}` rows the same way (numbers only
+in its output; see its header).
+
+A Hindsight export needs one caveat: Hindsight embeds each *fact* as
+`{fact} (happened in <date>) [{entities}]` (upstream
+`augment_texts_with_dates`) while storing the plain fact text, so vectors
+Hindsight stored for world/experience facts were computed over text an
+export does not carry. Against such an export the plain fact matches its
+stored vector only at cosine ~0.93–0.99, while observations (embedded
+from their text alone) match at 1.000000. That is a property of the
+export, not the model — the same model, pooling and tokenizer produce
+bit-identical vectors whenever the input string is the same — and it is
+why rustsight embeds the fact text alone and existing Hindsight data has
+to be re-retained rather than copied.
+
+`RUSTSIGHT_EMBED_DEVICE` defaults to `cpu` — deliberately unlike the
+reranker's `auto`: the model is small enough that the GPU is better spent
+on reranking, and a Hindsight deployment's CPU numbers transfer. `cuda`
+needs the `onnx-rerank-cuda` build and the same CUDA stack as the
+reranker; `auto` picks CUDA when that stack resolves. Every setting is
+read at startup; a bad value is a startup error.
+
+One thing a Hindsight deployer should know: switching a bank between
+`local` and an API model changes the embedding space, so memories retained
+with one are not semantically retrievable with the other. Pick one per
+database (or re-retain).
 
 ## Background consolidation
 `rustsight serve` and `rustsight mcp` spawn a worker that consolidates dirty

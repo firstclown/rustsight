@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Regenerate the local-embedding parity fixture.
+
+Generates ground-truth bge-small-en-v1.5 vectors with the reference
+implementation (sentence-transformers, the same code Hindsight's local
+embedding provider used) and writes them to
+
+  crates/rustsight-providers/tests/fixtures/embed_bge_small_v1.5.jsonl
+
+which `tests/embed_parity.rs` checks the in-process ONNX embedder against
+(`cargo test -p rustsight-providers --features onnx-rerank --test
+embed_parity -- --ignored`). Neutral, non-personal sentences only, so the
+output is safe to commit.
+
+Requires python3 with sentence-transformers installed and the model already
+cached (~/.cache/huggingface); runs offline (HF_HUB_OFFLINE=1) on CPU.
+Run from any directory:  scripts/embed-fixture
+"""
+import json
+import os
+from pathlib import Path
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+
+from sentence_transformers import SentenceTransformer  # noqa: E402
+
+MODEL = "BAAI/bge-small-en-v1.5"
+OUT = (
+    Path(__file__).resolve().parents[1]
+    / "crates/rustsight-providers/tests/fixtures/embed_bge_small_v1.5.jsonl"
+)
+
+TEXTS = [
+    "Alice joined Google last week and works on the search infrastructure team.",
+    "The quarterly review is scheduled for 2026-03-12 at 10:00 in the main conference room.",
+    "Paris is the capital of France.",
+    "Bob prefers to run his integration tests on CPU because the GPU is shared with the batch jobs.",
+    "The recipe calls for two cups of flour, a pinch of salt, and three eggs.",
+    "MySQL replication lag exceeded thirty seconds during the nightly backup window.",
+    "She plays the cello in a community orchestra that rehearses on Thursday evenings.",
+    "The migration moved 3,343 documents and 25,364 facts between two memory banks.",
+    "Water the ferns twice a week and keep them out of direct sunlight.",
+    "TypeScript strict mode caught three unused imports in the scheduler module.",
+    "The train to Montreal departs at 08:15 and arrives shortly after noon.",
+    "He set a goal to publish a blog post every Wednesday for the next three months.",
+    "A stranger fact: the meeting moved",
+    "ALL CAPS TEXT WITH NUMBERS 42 AND PUNCTUATION!!!",
+    "Ünïcödé: café, naïve, Zürich — 東京 — 🚀",
+    # ~600+ tokens: exercises truncation at 512 positions (reference truncates too).
+    " ".join(
+        f"Sentence number {i} describes a different aspect of the distributed system, "
+        f"including queue depth, retry policy, and timeout budgets for shard {i % 7}."
+        for i in range(120)
+    ),
+]
+
+
+def main() -> None:
+    model = SentenceTransformer(MODEL, device="cpu")
+    emb = model.encode(TEXTS, normalize_embeddings=True, convert_to_numpy=True)
+    assert emb.shape == (len(TEXTS), 384), emb.shape
+    norms = [float((row**2).sum() ** 0.5) for row in emb]
+    with open(OUT, "w", encoding="utf-8") as fh:
+        for text, row in zip(TEXTS, emb):
+            fh.write(json.dumps({"text": text, "embedding": [float(x) for x in row]}) + "\n")
+    print(f"wrote {len(TEXTS)} rows to {OUT}")
+    print(f"norms: min={min(norms):.6f} max={max(norms):.6f}")
+    print(f"max_seq_length={model.max_seq_length}")
+    cos = lambda a, b: float((emb[a] * emb[b]).sum())  # noqa: E731
+    print(f"cos(0,2) unrelated = {cos(0, 2):.4f}   cos(0,13) unrelated = {cos(0, 13):.4f}")
+    print(f"tokens in long text (ST tokenizer): {len(model.tokenizer.encode(TEXTS[-1]))}")
+
+
+if __name__ == "__main__":
+    main()
