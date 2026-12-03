@@ -265,6 +265,8 @@ async fn version() -> Json<Value> {
             "audit_log": false,
             "llm_trace": false,
             "store_document_text": true,
+            // rustsight-only: this binary can run RUSTSIGHT_EMBED=local.
+            "local_embeddings": rustsight_providers::LOCAL_EMBEDDINGS,
         },
     }))
 }
@@ -2710,6 +2712,12 @@ mod tests {
         let (_, version) = call(&app, Method::GET, "/version", None).await;
         assert_eq!(version["api_version"], HINDSIGHT_API_VERSION);
         assert_eq!(version["features"]["observations"], true);
+        // the build's provider capabilities, not a constant: a release
+        // binary with the `onnx-rerank` feature reports local embeddings
+        assert_eq!(
+            version["features"]["local_embeddings"],
+            rustsight_providers::LOCAL_EMBEDDINGS
+        );
     }
 
     #[tokio::test]

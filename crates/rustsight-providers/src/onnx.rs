@@ -4,7 +4,10 @@
 //! exported to ONNX, running in-process through the `ort` crate. Only
 //! compiled with the `onnx-rerank` cargo feature — the ONNX runtime adds
 //! ~50-100 MB of binaries, so it is opt-in (see the README for build and
-//! configuration instructions).
+//! configuration instructions). The same feature gates the local embedding
+//! model ([`super::onnx_embed`]), which reuses this module's runtime
+//! environment, model cache/downloader, tokenizer loading, and device
+//! handling.
 //!
 //! Model acquisition:
 //! - by default the model and tokenizer are downloaded from HuggingFace on
@@ -101,7 +104,7 @@ impl Default for OrtRerankSpec {
 /// survive repeated loads (tests, re-configuration).
 static ORT_ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
 
-fn ort_env() -> std::result::Result<&'static ort::environment::Environment, String> {
+pub(crate) fn ort_env() -> std::result::Result<&'static ort::environment::Environment, String> {
     if let Some(env) = ORT_ENV.get() {
         return Ok(env);
     }
@@ -155,7 +158,7 @@ impl OrtRerank {
             RerankDevice::Cuda => {
                 ensure_cuda_feature()?;
                 if !cuda_stack_available() {
-                    return Err(CUDA_MISSING_MSG.to_string());
+                    return Err(cuda_missing_msg("RUSTSIGHT_RERANK_DEVICE"));
                 }
                 true
             }
@@ -176,10 +179,10 @@ impl OrtRerank {
         let tokenizer = load_tokenizer(&tokenizer_path, spec.max_len)?;
 
         if !want_cuda {
-            let session = session_on(env, &model_path, EpPreference::Cpu)?;
+            let session = session_on(env, &model_path, EpPreference::Cpu, "reranker")?;
             return Ok(Self::from_parts(session, tokenizer, spec.batch_size));
         }
-        match session_on(env, &model_path, EpPreference::CudaRequired) {
+        match session_on(env, &model_path, EpPreference::CudaRequired, "reranker") {
             Ok(session) => Ok(Self::from_parts(session, tokenizer, spec.batch_size)),
             Err(err) if spec.device == RerankDevice::Auto => {
                 // Probe passed but the session refused (broken driver etc.).
@@ -191,10 +194,10 @@ impl OrtRerank {
                     spec.repo = crate::env::DEFAULT_RERANK_REPO.to_string();
                     let (model_path, tokenizer_path) = resolve_model_files(&spec).await?;
                     let tokenizer = load_tokenizer(&tokenizer_path, spec.max_len)?;
-                    let session = session_on(env, &model_path, EpPreference::Cpu)?;
+                    let session = session_on(env, &model_path, EpPreference::Cpu, "reranker")?;
                     return Ok(Self::from_parts(session, tokenizer, spec.batch_size));
                 }
-                let session = session_on(env, &model_path, EpPreference::Cpu)?;
+                let session = session_on(env, &model_path, EpPreference::Cpu, "reranker")?;
                 Ok(Self::from_parts(session, tokenizer, spec.batch_size))
             }
             Err(err) => Err(err),
@@ -305,7 +308,10 @@ impl OrtCore {
     }
 }
 
-fn tensor(shape: &[i64], data: Vec<i64>) -> std::result::Result<ort::value::Tensor<i64>, String> {
+pub(crate) fn tensor(
+    shape: &[i64],
+    data: Vec<i64>,
+) -> std::result::Result<ort::value::Tensor<i64>, String> {
     ort::value::Tensor::from_array((shape.to_vec(), data))
         .map_err(|e| format!("tensor build failed: {e}"))
 }
@@ -332,24 +338,35 @@ pub(crate) fn cuda_paired_repo(repo: &str) -> &str {
     }
 }
 
-const CUDA_MISSING_MSG: &str = "RUSTSIGHT_RERANK_DEVICE=cuda but no usable CUDA stack was \
-     found: need the NVIDIA driver plus CUDA 13 runtime libraries (libcudart.so.13, \
-     libcublas.so.13, libcublasLt.so.13, libcurand.so.10 — system install, CUDA toolkit, \
-     or LD_LIBRARY_PATH); see the reranking section of the README";
+/// Startup error for `var=cuda` on a host without the CUDA runtime stack
+/// (`var` is the device setting's name, e.g. `RUSTSIGHT_RERANK_DEVICE`).
+pub(crate) fn cuda_missing_msg(var: &str) -> String {
+    format!(
+        "{var}=cuda but no usable CUDA stack was found: need the NVIDIA driver plus \
+         CUDA 13 runtime libraries (libcudart.so.13, libcublas.so.13, libcublasLt.so.13, \
+         libcurand.so.10 — system install, CUDA toolkit, or LD_LIBRARY_PATH); see the \
+         reranking section of the README"
+    )
+}
 
 fn ensure_cuda_feature() -> std::result::Result<(), String> {
+    ensure_cuda_feature_for("RUSTSIGHT_RERANK_DEVICE")
+}
+
+/// The feature gate for `var=cuda`: a CPU-only build refuses CUDA loudly
+/// instead of quietly running on CPU.
+pub(crate) fn ensure_cuda_feature_for(var: &str) -> std::result::Result<(), String> {
     #[cfg(feature = "onnx-rerank-cuda")]
     {
+        let _ = var;
         Ok(())
     }
     #[cfg(not(feature = "onnx-rerank-cuda"))]
     {
-        Err(
-            "RUSTSIGHT_RERANK_DEVICE=cuda but this binary was built without the \
-             `onnx-rerank-cuda` feature; rebuild with `--features onnx-rerank-cuda` \
-             or use device=auto/cpu"
-                .to_string(),
-        )
+        Err(format!(
+            "{var}=cuda but this binary was built without the `onnx-rerank-cuda` feature; \
+             rebuild with `--features onnx-rerank-cuda` or use device=auto/cpu"
+        ))
     }
 }
 
@@ -358,7 +375,7 @@ fn ensure_cuda_feature() -> std::result::Result<(), String> {
 /// silently falls back to CPU when provider libraries are missing — without
 /// this check, `device=auto` would quietly claim CUDA while running on CPU.
 #[cfg(feature = "onnx-rerank-cuda")]
-fn cuda_stack_available() -> bool {
+pub(crate) fn cuda_stack_available() -> bool {
     let libs: &[&str] = if cfg!(target_os = "windows") {
         &[
             "nvcuda.dll",
@@ -381,26 +398,38 @@ fn cuda_stack_available() -> bool {
 }
 
 #[cfg(not(feature = "onnx-rerank-cuda"))]
-fn cuda_stack_available() -> bool {
+pub(crate) fn cuda_stack_available() -> bool {
     false
 }
 
-fn load_tokenizer(path: &Path, max_len: usize) -> std::result::Result<Tokenizer, String> {
+/// Truncation at `max_len` tokens, special tokens included — matching
+/// sentence-transformers' `max_seq_length`.
+pub(crate) fn truncation_params(max_len: usize) -> TruncationParams {
+    TruncationParams {
+        max_length: max_len,
+        strategy: TruncationStrategy::LongestFirst,
+        ..Default::default()
+    }
+}
+
+/// Loads a `tokenizer.json` with truncation at `max_len` tokens (special
+/// tokens included), matching sentence-transformers' `max_seq_length`.
+/// Padding is left to the caller so each batch pads to its longest member.
+pub(crate) fn load_tokenizer(
+    path: &Path,
+    max_len: usize,
+) -> std::result::Result<Tokenizer, String> {
     let mut tokenizer = Tokenizer::from_file(path)
         .map_err(|e| format!("failed to load tokenizer {}: {e}", path.display()))?;
     tokenizer
-        .with_truncation(Some(TruncationParams {
-            max_length: max_len,
-            strategy: TruncationStrategy::LongestFirst,
-            ..Default::default()
-        }))
+        .with_truncation(Some(truncation_params(max_len)))
         .map_err(|e| format!("failed to configure truncation: {e}"))?;
     Ok(tokenizer)
 }
 
 /// Which execution providers a session should be created with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EpPreference {
+pub(crate) enum EpPreference {
     /// CPU only, never register an accelerator EP.
     Cpu,
     /// Register CUDA (the model file must be CUDA-compatible — see
@@ -408,10 +437,13 @@ enum EpPreference {
     CudaRequired,
 }
 
-fn session_on(
+/// Opens `model_path` as a session on `pref`; `label` names the model in
+/// errors and the startup line ("rustsight: reranker running on CPU").
+pub(crate) fn session_on(
     env: &ort::environment::Environment,
     model_path: &Path,
     pref: EpPreference,
+    label: &str,
 ) -> std::result::Result<ort::session::Session, String> {
     let build =
         || ort::session::Session::builder(env).map_err(|e| format!("session builder failed: {e}"));
@@ -424,11 +456,11 @@ fn session_on(
                 .commit_from_file(model_path)
                 .map_err(|e| {
                     format!(
-                        "failed to load reranker model {} on CUDA: {e}",
+                        "failed to load {label} model {} on CUDA: {e}",
                         model_path.display()
                     )
                 })?;
-            eprintln!("rustsight: reranker running on CUDA");
+            eprintln!("rustsight: {label} running on CUDA");
             return Ok(session);
         }
     }
@@ -438,13 +470,10 @@ fn session_on(
             ensure_cuda_feature()?;
         }
     }
-    let session = build()?.commit_from_file(model_path).map_err(|e| {
-        format!(
-            "failed to load reranker model {}: {e}",
-            model_path.display()
-        )
-    })?;
-    eprintln!("rustsight: reranker running on CPU");
+    let session = build()?
+        .commit_from_file(model_path)
+        .map_err(|e| format!("failed to load {label} model {}: {e}", model_path.display()))?;
+    eprintln!("rustsight: {label} running on CPU");
     Ok(session)
 }
 
@@ -536,6 +565,32 @@ fn cache_complete(dir: &Path, needs_data: bool) -> bool {
         && (!needs_data || dir.join("model.onnx_data").is_file())
 }
 
+/// Where a downloaded model comes from — the fields every local ONNX
+/// model (reranker, embedder) shares. The tokenizer is always the repo's
+/// root `tokenizer.json`.
+pub(crate) struct ModelSource<'a> {
+    /// HuggingFace repo id used for first-run download.
+    pub repo: &'a str,
+    /// Model file within `repo`.
+    pub repo_file: &'a str,
+    /// Optional hex sha256 pin for the downloaded model file; a mismatching
+    /// download is refused.
+    pub model_sha256: Option<&'a str>,
+    /// Download cache root; defaults to `~/.rustsight/models`.
+    pub cache_dir: Option<&'a Path>,
+}
+
+impl OrtRerankSpec {
+    fn source(&self) -> ModelSource<'_> {
+        ModelSource {
+            repo: &self.repo,
+            repo_file: &self.repo_file,
+            model_sha256: self.model_sha256.as_deref(),
+            cache_dir: self.cache_dir.as_deref(),
+        }
+    }
+}
+
 async fn resolve_model_files(
     spec: &OrtRerankSpec,
 ) -> std::result::Result<(PathBuf, PathBuf), String> {
@@ -570,12 +625,21 @@ async fn resolve_model_files(
         }
         return Ok((m, t));
     }
+    resolve_cached_model(&spec.source()).await
+}
 
-    let cache_root = match &spec.cache_dir {
-        Some(d) => d.clone(),
+/// Locate `src`'s model + tokenizer in the download cache, downloading
+/// from HuggingFace on first use. The cache directory is
+/// `<cache_root>/<owner>--<repo>/`, holding `model.onnx`, `tokenizer.json`,
+/// an optional `model.onnx_data` sibling, and the `.complete` marker.
+pub(crate) async fn resolve_cached_model(
+    src: &ModelSource<'_>,
+) -> std::result::Result<(PathBuf, PathBuf), String> {
+    let cache_root = match src.cache_dir {
+        Some(d) => d.to_path_buf(),
         None => default_models_dir()?,
     };
-    let dir = cache_root.join(spec.repo.replace('/', "--"));
+    let dir = cache_root.join(src.repo.replace('/', "--"));
     let model = dir.join("model.onnx");
     let tokenizer = dir.join("tokenizer.json");
     let data = dir.join("model.onnx_data");
@@ -583,7 +647,7 @@ async fn resolve_model_files(
     // fp32 exports keep their weights in a sibling `<repo_file>_data` blob
     // referenced by the bare name `model.onnx_data`; quantized exports are
     // self-contained. Probe for the sibling so both work.
-    let data_repo_file = format!("{}_data", spec.repo_file);
+    let data_repo_file = format!("{}_data", src.repo_file);
 
     // Cache check first, before any network: the `.complete` marker is
     // stamped only after every file of a model landed, so a marked cache is
@@ -593,7 +657,7 @@ async fn resolve_model_files(
     }
 
     let token = hf_token();
-    let external_data = match hf_file_exists(&spec.repo, &data_repo_file, token.as_deref()).await {
+    let external_data = match hf_file_exists(src.repo, &data_repo_file, token.as_deref()).await {
         Ok(exists) => exists,
         Err(err) => {
             // Unmarked-but-full cache (written by an older rustsight) on an
@@ -621,7 +685,7 @@ async fn resolve_model_files(
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("failed to create models cache {}: {e}", dir.display()))?;
     download_hf_file(
-        &spec.repo,
+        src.repo,
         "tokenizer.json",
         &tokenizer,
         token.as_deref(),
@@ -629,15 +693,15 @@ async fn resolve_model_files(
     )
     .await?;
     download_hf_file(
-        &spec.repo,
-        &spec.repo_file,
+        src.repo,
+        src.repo_file,
         &model,
         token.as_deref(),
-        spec.model_sha256.as_deref(),
+        src.model_sha256,
     )
     .await?;
     if external_data {
-        download_hf_file(&spec.repo, &data_repo_file, &data, token.as_deref(), None).await?;
+        download_hf_file(src.repo, &data_repo_file, &data, token.as_deref(), None).await?;
     }
     // Stamp the marker last: a download that crashed or failed midway
     // leaves no marker, so the next boot treats the cache as a miss and
@@ -727,7 +791,8 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// temp file, renamed into place only after the full body passed size and
 /// (optionally) sha256 verification, so a partial or corrupted download
 /// never shadows a good model. `expected_sha256` is the optional hex pin
-/// for the model file (`RUSTSIGHT_RERANK_MODEL_SHA256`).
+/// for the model file (`RUSTSIGHT_RERANK_MODEL_SHA256` /
+/// `RUSTSIGHT_EMBED_MODEL_SHA256`).
 async fn download_hf_file(
     repo: &str,
     file: &str,
@@ -816,7 +881,8 @@ async fn stream_to_file(
         if !got.eq_ignore_ascii_case(expected) {
             return Err(format!(
                 "sha256 mismatch for {url}: expected {expected}, got {got}; if the upstream \
-                 file changed legitimately, update RUSTSIGHT_RERANK_MODEL_SHA256"
+                 file changed legitimately, update its pin (RUSTSIGHT_RERANK_MODEL_SHA256 / \
+                 RUSTSIGHT_EMBED_MODEL_SHA256)"
             ));
         }
     }

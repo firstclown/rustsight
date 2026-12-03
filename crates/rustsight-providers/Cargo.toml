@@ -6,9 +6,12 @@ license.workspace = true
 description = "LLM, embedding, and rerank providers for rustsight (OpenAI-compatible HTTP + mocks)"
 
 [features]
-# Local ONNX cross-encoder reranker (RS-4): pulls in the `ort` ONNX runtime
-# (~50-100 MB of prebuilt binaries) and the HuggingFace `tokenizers` crate.
-# Opt-in so default builds stay light; the release binary is built with
+# Local ONNX models, in-process: the bge-reranker-v2-m3 cross-encoder
+# reranker (RS-4, RUSTSIGHT_RERANK=local) and the bge-small-en-v1.5
+# sentence embedder (RUSTSIGHT_EMBED=local). Pulls in the `ort` ONNX
+# runtime (~50-100 MB of prebuilt binaries) and the HuggingFace
+# `tokenizers` crate. Opt-in so default builds stay light; the release
+# binary is built with
 # `cargo build --release -p rustsight-cli --features onnx-rerank`.
 onnx-rerank = ["dep:ort", "dep:tokenizers", "dep:sha2"]
 # CUDA build of the above: ONNX Runtime with CUDA execution-provider
@@ -34,4 +37,8 @@ tokio = { workspace = true }
 
 [[example]]
 name = "rerank_latency"
+required-features = ["onnx-rerank"]
+
+[[example]]
+name = "embed_parity"
 required-features = ["onnx-rerank"]

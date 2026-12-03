@@ -128,6 +128,13 @@ export RUSTSIGHT_LLM_BASE_URL=https://api.openai.com/v1   # or OpenRouter, Ollam
 export RUSTSIGHT_EMBED_MODEL=text-embedding-3-small # default; embeddings reuse the LLM endpoint unless set
 ```
 
+- `RUSTSIGHT_EMBED=local` embeds in-process instead — bge-small-en-v1.5
+  (384-d), the model Hindsight's local provider uses, so
+  `HINDSIGHT_API_EMBEDDINGS_PROVIDER=local` keeps working. It rides on the
+  same `onnx-rerank` build as the reranker (the prebuilt binary has it);
+  the model downloads on first use. See "Local embeddings" in
+  [docs/reference.md](docs/reference.md).
+
 ### Reranking
 
 Cross-encoder reranking accounts for much of the recall quality. Without a

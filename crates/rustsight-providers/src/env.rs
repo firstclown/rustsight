@@ -62,14 +62,129 @@ impl RerankDevice {
     /// Parses `RUSTSIGHT_RERANK_DEVICE`; unknown values are rejected so a
     /// typo can't silently pin the reranker to the wrong device.
     pub fn parse(value: &str) -> std::result::Result<Self, String> {
+        Self::parse_var("RUSTSIGHT_RERANK_DEVICE", value)
+    }
+
+    /// Parses an `auto` / `cpu` / `cuda` device setting, naming `var` in
+    /// the error (the reranker and the local embedder each have one).
+    pub fn parse_var(var: &str, value: &str) -> std::result::Result<Self, String> {
         match value.trim().to_ascii_lowercase().as_str() {
             "" | "auto" => Ok(RerankDevice::Auto),
             "cpu" => Ok(RerankDevice::Cpu),
             "cuda" | "gpu" => Ok(RerankDevice::Cuda),
             other => Err(format!(
-                "invalid RUSTSIGHT_RERANK_DEVICE value {other:?}: expected auto, cpu, or cuda"
+                "invalid {var} value {other:?}: expected auto, cpu, or cuda"
             )),
         }
+    }
+}
+
+/// How embeddings are provided, parsed from `RUSTSIGHT_EMBED` (alias
+/// `HINDSIGHT_API_EMBEDDINGS_PROVIDER`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EmbedMode {
+    /// OpenAI-compatible `/embeddings` endpoint (`RUSTSIGHT_EMBED_BASE_URL`
+    /// etc.).
+    #[default]
+    Api,
+    /// In-process ONNX sentence embeddings ([`crate::onnx_embed::OrtEmbed`],
+    /// requires the `onnx-rerank` build feature) — Hindsight's `local`
+    /// provider.
+    Local,
+}
+
+impl EmbedMode {
+    fn parse(value: &str, var: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "api" | "openai" | "remote" => Ok(EmbedMode::Api),
+            "local" | "onnx" => Ok(EmbedMode::Local),
+            other => Err(format!(
+                "invalid {var} value {other:?}: rustsight supports local (in-process ONNX) \
+                 or api/openai (an OpenAI-compatible endpoint)"
+            )),
+        }
+    }
+}
+
+/// Default model for local embeddings: the model Hindsight's local provider
+/// runs (384-d, CPU-sized). Override with `RUSTSIGHT_EMBED_MODEL_REPO`.
+pub const DEFAULT_EMBED_REPO: &str = "BAAI/bge-small-en-v1.5";
+/// Model file inside [`DEFAULT_EMBED_REPO`]: the official fp32 ONNX export.
+pub const DEFAULT_EMBED_REPO_FILE: &str = "onnx/model.onnx";
+
+/// The `RUSTSIGHT_EMBED*` settings: which provider to use, plus the
+/// local-model settings that apply when it is `local`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedSettings {
+    pub mode: EmbedMode,
+    /// `RUSTSIGHT_EMBED_MODEL_REPO` (alias
+    /// `HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL`): HuggingFace repo id.
+    pub model_repo: String,
+    /// `RUSTSIGHT_EMBED_MODEL_FILE`: model file inside the repo.
+    pub model_file: String,
+    /// `RUSTSIGHT_EMBED_MODEL_SHA256`: optional hex pin for the downloaded
+    /// model file.
+    pub model_sha256: Option<String>,
+    /// `RUSTSIGHT_EMBED_DEVICE`: `cpu` (default), `cuda`, or `auto`.
+    pub device: String,
+    /// `RUSTSIGHT_EMBED_BATCH`: texts per ONNX run (default 32).
+    pub batch: usize,
+    /// `RUSTSIGHT_EMBED_MAX_LEN`: tokenizer truncation length (default 512).
+    pub max_len: usize,
+}
+
+impl EmbedSettings {
+    /// Reads the settings over `lookup` (tests pass a map instead of
+    /// mutating the process environment). `RUSTSIGHT_*` names win over
+    /// their `HINDSIGHT_API_*` aliases; malformed values are rejected.
+    fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let first = |names: &[&str]| {
+            names
+                .iter()
+                .find_map(|n| lookup(n))
+                .filter(|v| !v.is_empty())
+        };
+        let mode = match first(&["RUSTSIGHT_EMBED"]) {
+            Some(v) => EmbedMode::parse(&v, "RUSTSIGHT_EMBED")?,
+            None => match first(&["HINDSIGHT_API_EMBEDDINGS_PROVIDER"]) {
+                Some(v) => EmbedMode::parse(&v, "HINDSIGHT_API_EMBEDDINGS_PROVIDER")?,
+                None => EmbedMode::Api,
+            },
+        };
+        let model_repo = first(&[
+            "RUSTSIGHT_EMBED_MODEL_REPO",
+            "HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL",
+        ])
+        .unwrap_or_else(|| DEFAULT_EMBED_REPO.to_string());
+        let model_file = first(&["RUSTSIGHT_EMBED_MODEL_FILE"])
+            .unwrap_or_else(|| DEFAULT_EMBED_REPO_FILE.to_string());
+        let model_sha256 = parse_sha256(
+            first(&["RUSTSIGHT_EMBED_MODEL_SHA256"]).as_deref(),
+            "RUSTSIGHT_EMBED_MODEL_SHA256",
+        )?;
+        let device = first(&["RUSTSIGHT_EMBED_DEVICE"]).unwrap_or_else(|| "cpu".to_string());
+        RerankDevice::parse_var("RUSTSIGHT_EMBED_DEVICE", &device)?;
+        Ok(Self {
+            mode,
+            model_repo,
+            model_file,
+            model_sha256,
+            device,
+            batch: parse_num(
+                "RUSTSIGHT_EMBED_BATCH",
+                lookup("RUSTSIGHT_EMBED_BATCH").as_deref(),
+                32,
+                1,
+                256,
+            ),
+            max_len: parse_num(
+                "RUSTSIGHT_EMBED_MAX_LEN",
+                lookup("RUSTSIGHT_EMBED_MAX_LEN").as_deref(),
+                512,
+                16,
+                8192,
+            ),
+        })
     }
 }
 
@@ -133,6 +248,9 @@ pub struct ProviderEnv {
     pub embed_base_url: String,
     pub embed_api_key: String,
     pub embed_model: String,
+    /// `RUSTSIGHT_EMBED` (api | local) and the local-ONNX model settings;
+    /// the three fields above apply to `api` only.
+    pub embed: EmbedSettings,
     pub rerank_mode: RerankMode,
     pub rerank_url: Option<String>,
     pub rerank_api_key: String,
@@ -210,8 +328,15 @@ fn var_opt(name: &str) -> Option<String> {
 }
 
 fn var_num(name: &str, default: usize, min: usize, max: usize) -> usize {
-    match std::env::var(name) {
-        Ok(v) if !v.is_empty() => v
+    parse_num(name, var_opt(name).as_deref(), default, min, max)
+}
+
+/// A numeric setting over an injectable lookup: absent or empty means
+/// `default`, out-of-range values clamp to `min..=max`, and an unparsable
+/// value warns and falls back to `default`.
+fn parse_num(name: &str, value: Option<&str>, default: usize, min: usize, max: usize) -> usize {
+    match value {
+        Some(v) if !v.is_empty() => v
             .trim()
             .parse::<usize>()
             .map(|n| n.clamp(min, max))
@@ -295,6 +420,7 @@ impl ProviderEnv {
         let embed_base_url = var("RUSTSIGHT_EMBED_BASE_URL", &llm_base_url);
         let embed_api_key = var("RUSTSIGHT_EMBED_API_KEY", &llm_api_key);
         let embed_model = var("RUSTSIGHT_EMBED_MODEL", "text-embedding-3-small");
+        let embed = EmbedSettings::from_lookup(&var_opt)?;
         let rerank_mode = RerankMode::parse(var_opt("RUSTSIGHT_RERANK"))?;
         let rerank_url = var_opt("RUSTSIGHT_RERANK_URL");
         let rerank_api_key = var("RUSTSIGHT_RERANK_API_KEY", &llm_api_key);
@@ -318,6 +444,7 @@ impl ProviderEnv {
             embed_base_url,
             embed_api_key,
             embed_model,
+            embed,
             rerank_mode,
             rerank_url,
             rerank_api_key,
@@ -370,7 +497,9 @@ pub type Providers = (
 /// Builds the production provider stack. Falls back to `NoopRerank` (raw RRF
 /// recall order) only when no reranker is configured, and warns loudly then:
 /// the paper attributes a significant share of its benchmark lead to
-/// cross-encoder reranking (RS-4).
+/// cross-encoder reranking (RS-4). A local embedding model (or reranker)
+/// is downloaded and loaded here, so a broken local config fails startup
+/// rather than the first retain.
 pub async fn build_providers(env: &ProviderEnv) -> Result<Providers, String> {
     let client = http_client()?;
     let llm = Arc::new(OpenAiCompat {
@@ -379,13 +508,16 @@ pub async fn build_providers(env: &ProviderEnv) -> Result<Providers, String> {
         api_key: env.llm_api_key.clone(),
         model: env.llm_model.clone(),
     });
-    let embed = Arc::new(OpenAiEmbed {
-        client: client.clone(),
-        base_url: env.embed_base_url.clone(),
-        api_key: env.embed_api_key.clone(),
-        model: env.embed_model.clone(),
-        dim_cache: std::sync::Mutex::new(1536),
-    });
+    let embed: Arc<dyn EmbedProvider> = match env.embed.mode {
+        EmbedMode::Api => Arc::new(OpenAiEmbed {
+            client: client.clone(),
+            base_url: env.embed_base_url.clone(),
+            api_key: env.embed_api_key.clone(),
+            model: env.embed_model.clone(),
+            dim_cache: std::sync::Mutex::new(1536),
+        }),
+        EmbedMode::Local => local_embed(env).await?,
+    };
     let rerank: Arc<dyn RerankProvider> = match env.rerank_mode {
         RerankMode::Off => Arc::new(NoopRerank),
         RerankMode::Api => api_rerank(env, &client)?,
@@ -436,6 +568,24 @@ async fn local_rerank(_env: &ProviderEnv) -> Result<Arc<dyn RerankProvider>, Str
     )
 }
 
+#[cfg(feature = "onnx-rerank")]
+async fn local_embed(env: &ProviderEnv) -> Result<Arc<dyn EmbedProvider>, String> {
+    use crate::onnx_embed::{OrtEmbed, OrtEmbedSpec};
+    let embed = OrtEmbed::load(OrtEmbedSpec::from_provider_env(env)).await?;
+    Ok(Arc::new(embed))
+}
+
+#[cfg(not(feature = "onnx-rerank"))]
+async fn local_embed(_env: &ProviderEnv) -> Result<Arc<dyn EmbedProvider>, String> {
+    Err(
+        "local ONNX embeddings were requested (RUSTSIGHT_EMBED=local or \
+         HINDSIGHT_API_EMBEDDINGS_PROVIDER=local) but this binary was built \
+         without the `onnx-rerank` feature; rebuild with `--features \
+         onnx-rerank`, or use RUSTSIGHT_EMBED=api"
+            .to_string(),
+    )
+}
+
 fn warn_no_reranker() {
     eprintln!(
         "rustsight: WARNING — no reranker configured; recall order falls back to raw \
@@ -452,6 +602,37 @@ pub fn build_mock_providers() -> Providers {
         Arc::new(MockEmbed::default()),
         Arc::new(MockRerank),
     )
+}
+
+/// A `ProviderEnv` with every default, independent of the process
+/// environment (tests override individual fields on it).
+#[cfg(test)]
+pub(crate) fn test_env() -> ProviderEnv {
+    let embed = EmbedSettings::from_lookup(&|_| None).expect("defaults are valid");
+    ProviderEnv {
+        llm_base_url: "https://api.openai.com/v1".into(),
+        llm_api_key: String::new(),
+        llm_model: "gpt-4o-mini".into(),
+        retain_llm: None,
+        reflect_llm: None,
+        consolidate_llm: None,
+        embed_base_url: "https://api.openai.com/v1".into(),
+        embed_api_key: String::new(),
+        embed_model: "text-embedding-3-small".into(),
+        embed,
+        rerank_mode: RerankMode::Off,
+        rerank_url: None,
+        rerank_api_key: String::new(),
+        rerank_model: String::new(),
+        rerank_model_path: None,
+        rerank_model_repo: DEFAULT_RERANK_REPO.into(),
+        rerank_model_file: DEFAULT_RERANK_REPO_FILE.into(),
+        rerank_model_sha256: None,
+        rerank_models_dir: None,
+        rerank_batch_size: 16,
+        rerank_max_len: 512,
+        rerank_device: "auto".into(),
+    }
 }
 
 #[cfg(test)]
@@ -570,6 +751,15 @@ mod tests {
         assert_eq!(RerankDevice::parse("gpu"), Ok(RerankDevice::Cuda));
         assert!(RerankDevice::parse("cudaa").is_err());
         assert!(RerankDevice::parse("metal").is_err());
+        // the shared parser names the variable it was given
+        assert_eq!(
+            RerankDevice::parse_var("RUSTSIGHT_EMBED_DEVICE", "gpu"),
+            Ok(RerankDevice::Cuda)
+        );
+        assert_eq!(
+            RerankDevice::parse_var("X", "metal"),
+            Err("invalid X value \"metal\": expected auto, cpu, or cuda".to_string())
+        );
     }
 
     #[test]
@@ -585,5 +775,150 @@ mod tests {
         assert!(parse_sha256(Some("a".repeat(63)).as_deref(), "X").is_err());
         assert!(parse_sha256(Some("z".repeat(64)).as_deref(), "X").is_err());
         assert!(parse_sha256(Some("nothex"), "X").is_err());
+    }
+
+    fn embed_settings(pairs: &[(&str, &str)]) -> Result<EmbedSettings, String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        EmbedSettings::from_lookup(&|name| map.get(name).cloned())
+    }
+
+    #[test]
+    fn embed_settings_default_to_the_api_endpoint() {
+        let s = embed_settings(&[]).unwrap();
+        assert_eq!(s.mode, EmbedMode::Api);
+        assert_eq!(s.model_repo, DEFAULT_EMBED_REPO);
+        assert_eq!(s.model_file, DEFAULT_EMBED_REPO_FILE);
+        assert_eq!(s.model_sha256, None);
+        assert_eq!(s.device, "cpu");
+        assert_eq!(s.batch, 32);
+        assert_eq!(s.max_len, 512);
+        // an empty value counts as unset
+        assert_eq!(
+            embed_settings(&[("HINDSIGHT_API_EMBEDDINGS_PROVIDER", "")])
+                .unwrap()
+                .mode,
+            EmbedMode::Api
+        );
+    }
+
+    #[test]
+    fn embed_mode_honors_hindsight_aliases_and_rustsight_precedence() {
+        // the Hindsight spelling selects local embeddings ...
+        assert_eq!(
+            embed_settings(&[("HINDSIGHT_API_EMBEDDINGS_PROVIDER", "local")])
+                .unwrap()
+                .mode,
+            EmbedMode::Local
+        );
+        // ... and its openai spelling is the endpoint
+        assert_eq!(
+            embed_settings(&[("HINDSIGHT_API_EMBEDDINGS_PROVIDER", "openai")])
+                .unwrap()
+                .mode,
+            EmbedMode::Api
+        );
+        // the rustsight name wins when both are set, either way round
+        assert_eq!(
+            embed_settings(&[
+                ("HINDSIGHT_API_EMBEDDINGS_PROVIDER", "local"),
+                ("RUSTSIGHT_EMBED", "api"),
+            ])
+            .unwrap()
+            .mode,
+            EmbedMode::Api
+        );
+        assert_eq!(
+            embed_settings(&[
+                ("HINDSIGHT_API_EMBEDDINGS_PROVIDER", "openai"),
+                ("RUSTSIGHT_EMBED", " LOCAL "),
+            ])
+            .unwrap()
+            .mode,
+            EmbedMode::Local
+        );
+        // model repo: alias, then rustsight precedence
+        let s = embed_settings(&[(
+            "HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL",
+            "BAAI/bge-base-en-v1.5",
+        )])
+        .unwrap();
+        assert_eq!(s.model_repo, "BAAI/bge-base-en-v1.5");
+        let s = embed_settings(&[
+            ("HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL", "a/b"),
+            ("RUSTSIGHT_EMBED_MODEL_REPO", "c/d"),
+        ])
+        .unwrap();
+        assert_eq!(s.model_repo, "c/d");
+        // an unknown provider is refused rather than silently falling back
+        let err = embed_settings(&[("HINDSIGHT_API_EMBEDDINGS_PROVIDER", "litellm")]).unwrap_err();
+        assert!(
+            err.contains("litellm") && err.contains("HINDSIGHT_API_EMBEDDINGS_PROVIDER"),
+            "{err}"
+        );
+        let err = embed_settings(&[("RUSTSIGHT_EMBED", "locall")]).unwrap_err();
+        assert!(
+            err.contains("RUSTSIGHT_EMBED") && err.contains("locall"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn embed_model_settings_validate_and_clamp() {
+        let pin = "ab".repeat(32);
+        let s = embed_settings(&[
+            ("RUSTSIGHT_EMBED_MODEL_FILE", "onnx/model_fp16.onnx"),
+            ("RUSTSIGHT_EMBED_MODEL_SHA256", &pin),
+            ("RUSTSIGHT_EMBED_DEVICE", " CUDA "),
+            ("RUSTSIGHT_EMBED_BATCH", "9999"),
+            ("RUSTSIGHT_EMBED_MAX_LEN", "8"),
+        ])
+        .unwrap();
+        assert_eq!(s.model_file, "onnx/model_fp16.onnx");
+        assert_eq!(s.model_sha256.as_deref(), Some(pin.as_str()));
+        // kept verbatim (valid); the embedder normalizes it
+        assert_eq!(s.device, " CUDA ");
+        assert_eq!(s.batch, 256);
+        assert_eq!(s.max_len, 16);
+        // malformed pin and device fail closed
+        assert!(embed_settings(&[("RUSTSIGHT_EMBED_MODEL_SHA256", "nothex")]).is_err());
+        assert!(embed_settings(&[("RUSTSIGHT_EMBED_DEVICE", "metal")]).is_err());
+    }
+
+    /// Without the `onnx-rerank` feature, asking for local embeddings is a
+    /// startup error that names the fix — not a failure on the first retain.
+    #[cfg(not(feature = "onnx-rerank"))]
+    #[tokio::test]
+    async fn local_embeddings_on_a_featureless_build_fail_at_startup() {
+        let mut env = test_env();
+        env.embed.mode = EmbedMode::Local;
+        let err = match build_providers(&env).await {
+            Err(msg) => msg,
+            Ok(_) => panic!("expected a startup error"),
+        };
+        assert!(
+            err.contains("onnx-rerank") && err.contains("RUSTSIGHT_EMBED=local"),
+            "{err}"
+        );
+    }
+
+    /// With the feature, `build_providers` wires `RUSTSIGHT_EMBED=local` to
+    /// the in-process model and nothing else changes about the stack.
+    #[cfg(feature = "onnx-rerank")]
+    #[tokio::test]
+    #[ignore = "downloads the embedding model on first run; run explicitly with --ignored"]
+    async fn local_embeddings_build_the_onnx_embedder() {
+        let mut env = test_env();
+        env.embed.mode = EmbedMode::Local;
+        let (_, embed, _) = build_providers(&env).await.unwrap();
+        assert_eq!(embed.dim(), 384);
+        let out = embed
+            .embed(vec!["Paris is the capital of France.".into()])
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].len(), 384);
     }
 }
