@@ -21,9 +21,8 @@
 
 use crate::env::{RerankDevice, DEFAULT_EMBED_REPO, DEFAULT_EMBED_REPO_FILE};
 use crate::onnx::{
-    cuda_missing_msg, cuda_stack_available, ensure_cuda_feature_for, load_tokenizer, ort_env,
-    padded_batch, resolve_cached_model, session_on, tensor, truncation_params, EpPreference,
-    ModelSource,
+    load_tokenizer, ort_env, padded_batch, resolve_cached_model, resolve_device, session_on,
+    tensor, truncation_params, EpPreference, ModelSource,
 };
 use crate::pooling::{embed_in_batches, pool_batch, Pooling};
 use async_trait::async_trait;
@@ -136,22 +135,13 @@ impl OrtEmbed {
     ///
     /// Device policy mirrors the reranker except that CPU is the default:
     /// the model is tiny, and the GPU belongs to the reranker. `auto` picks
-    /// CUDA only when this binary was built with `onnx-rerank-cuda` and the
-    /// CUDA runtime stack resolves; `cuda` fails loudly instead of
-    /// falling back.
+    /// CUDA only when this binary was built with `onnx-rerank-cuda`, the
+    /// CUDA runtime stack resolves, and ONNX Runtime can load its CUDA
+    /// provider libraries from the start path's directory; `cuda` fails
+    /// loudly instead of falling back.
     pub async fn load(spec: OrtEmbedSpec) -> std::result::Result<Self, String> {
         let env = ort_env()?;
-        let want_cuda = match spec.device {
-            RerankDevice::Cpu => false,
-            RerankDevice::Cuda => {
-                ensure_cuda_feature_for(EMBED_DEVICE_VAR)?;
-                if !cuda_stack_available() {
-                    return Err(cuda_missing_msg(EMBED_DEVICE_VAR));
-                }
-                true
-            }
-            RerankDevice::Auto => cuda_stack_available(),
-        };
+        let want_cuda = resolve_device(env, spec.device, EMBED_DEVICE_VAR, MODEL_LABEL)?;
         let (model_path, tokenizer_path) = resolve_cached_model(&ModelSource {
             repo: &spec.repo,
             repo_file: &spec.repo_file,

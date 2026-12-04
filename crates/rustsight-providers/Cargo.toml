@@ -17,6 +17,8 @@ onnx-rerank = ["dep:ort", "dep:tokenizers", "dep:sha2"]
 # CUDA build of the above: ONNX Runtime with CUDA execution-provider
 # kernels (needs NVIDIA driver + CUDA 13 runtime + cuDNN 9 at run time;
 # falls back to CPU automatically unless RUSTSIGHT_RERANK_DEVICE=cuda).
+# Also needs ONNX Runtime's CUDA provider libraries beside the executable
+# at run time (onnx.rs `cuda_provider_loads`); the release tarball ships them.
 onnx-rerank-cuda = ["onnx-rerank", "ort/cuda", "dep:libloading"]
 
 [dependencies]

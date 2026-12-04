@@ -3,15 +3,16 @@
 # hygiene; the manual counterpart to the eventual upload-on-tag CI job).
 #
 # Usage:
-#   scripts/release v0.1.0                    # gates -> build -> tag -> release
-#   scripts/release v0.1.0 --cpu              # CPU-only reranker binary
+#   scripts/release v0.1.0                    # cuda asset: gates -> build -> tag -> release
+#   scripts/release v0.1.0 --cpu              # cpu asset, added to that same release
 #   scripts/release v0.1.0 --skip-gates       # skip fmt/clippy/test — only use
 #                                             # when you just ran them on this
 #                                             # exact tree
 #   scripts/release v0.1.0 --notes-file=F.md  # curated notes (default:
 #                                             # --generate-notes)
 #   scripts/release v0.1.0 --draft            # create a draft release to review
-#   scripts/release v0.1.0 --dry-run          # preflight + plan, no side effects
+#   scripts/release v0.1.0 --dry-run          # preflight + plan + package
+#                                             # assertion; no tag or release
 #
 # Stages:
 #   1. preflight: clean tree, HEAD pushed to its upstream, gh authenticated,
@@ -20,12 +21,18 @@
 #   3. build:     scripts/build-release — CUDA reranker by default (the binary
 #                 falls back to CPU automatically on hosts without an NVIDIA
 #                 stack), --cpu for CPU-only
-#   4. package:   dist/rustsight-<ver>-<arch>-unknown-linux-gnu.tar.gz (binary
-#                 + LICENSE + NOTICE + README.md + docs/reference.md) plus a
-#                 .sha256 sidecar
+#   4. package:   dist/rustsight-<ver>-<arch>-unknown-linux-gnu-<flavor>.tar.gz
+#                 (flavor cuda | cpu): the binary + LICENSE + NOTICE +
+#                 README.md + docs/reference.md, and for the CUDA build ONNX
+#                 Runtime's provider libraries beside the binary (see
+#                 stage_ep_libs below) — plus a .sha256 sidecar
 #   5. tag:       annotated v<ver> on HEAD, pushed; an existing tag on HEAD is
-#                 reused, one pointing elsewhere is an error
+#      reused, one pointing elsewhere is an error
 #   6. release:   gh release create with the tarball + checksum attached
+#
+# --dry-run preflights and prints the plan, and also stages + asserts the
+# package from whatever build sits in target/release/ (nothing is built,
+# tagged, or uploaded).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -51,7 +58,7 @@ while [[ $# -gt 0 ]]; do
         --dry-run) DRY_RUN=1; shift ;;
         --notes-file) [[ $# -ge 2 ]] || die "--notes-file needs a value"; NOTES_FILE="$2"; shift 2 ;;
         --notes-file=*) NOTES_FILE="${1#--notes-file=}"; shift ;;
-        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d'; exit 0 ;;
         -*) die "unknown flag: $1" ;;
         *) [[ -z "$VERSION" ]] || die "unexpected extra argument: $1"
            VERSION="$1"; shift ;;
@@ -62,8 +69,9 @@ done
 VERSION="${VERSION#v}"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "bad version '$VERSION' (expected vX.Y.Z)"
 TAG="v$VERSION"
-BUILD_LABEL="CUDA reranker (auto-falls back to CPU)"
-if (( CPU )); then BUILD_LABEL="CPU-only reranker"; fi
+FLAVOR="cuda"
+BUILD_LABEL="CUDA reranker + ONNX Runtime CUDA provider libraries (auto-falls back to CPU)"
+if (( CPU )); then FLAVOR="cpu"; BUILD_LABEL="CPU-only reranker"; fi
 
 say "preflight for $TAG"
 
@@ -85,11 +93,6 @@ gh auth status -h github.com >/dev/null 2>&1 \
 REPO="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
 say "repo: $REPO ($UPSTREAM at $(git rev-parse --short HEAD))"
 
-if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-    die "release $TAG already exists: https://github.com/$REPO/releases/tag/$TAG \
-(gh release upload can add missing assets)"
-fi
-
 if (( DRY_RUN )); then
     say "dry run: skipping gates, build, tag, and release"
 elif (( SKIP_GATES )); then
@@ -102,18 +105,117 @@ else
 fi
 
 ARCH="$(uname -m)"
-NAME="rustsight-${VERSION}-${ARCH}-unknown-linux-gnu"
+NAME="rustsight-${VERSION}-${ARCH}-unknown-linux-gnu-${FLAVOR}"
 ASSET="dist/${NAME}.tar.gz"
 CHECKSUM="dist/${NAME}.tar.gz.sha256"
+STAGE="dist/stage/$NAME"
+
+# Each flavor is one run: the first creates the release, a run for the other
+# flavor adds its assets — but only to the release of this exact commit, and
+# only if that flavor is missing. Anything else is an attempted re-release.
+ADD_TO_RELEASE=0
+if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+    TAGGED="$(git rev-parse -q --verify "refs/tags/$TAG^{commit}" 2>/dev/null || true)"
+    if [[ -n "$TAGGED" && "$TAGGED" == "$(git rev-parse HEAD)" ]] \
+        && ! gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name' \
+            | grep -qx "${NAME}.tar.gz"; then
+        ADD_TO_RELEASE=1
+        say "release $TAG exists for HEAD without ${NAME}.tar.gz — this run adds the $FLAVOR assets to it"
+    else
+        die "release $TAG already exists: https://github.com/$REPO/releases/tag/$TAG \
+(to rebuild it, delete the release and the tag first)"
+    fi
+fi
+
+# ONNX Runtime loads its CUDA execution provider at run time from shared libraries in the
+# directory of the path used to start the program — libonnxruntime_providers_shared.so first,
+# then libonnxruntime_providers_cuda.so — and when either is missing it runs the model on CPU
+# without a word. cargo leaves them in target/release/ as SYMLINKS into ~/.cache/ort.pyke.io/,
+# so a tarball of the binary alone is a CPU reranker that prints "running on CUDA" (v0.1.1
+# shipped exactly that). They are copied dereferenced; the *_tensorrt*.so providers are not
+# needed and never staged.
+EP_LIBS=(libonnxruntime_providers_cuda.so libonnxruntime_providers_shared.so)
+
+stage_ep_libs() {
+    local lib f candidates=() staged=()
+    if (( CPU )); then
+        # A CPU build produces no provider libraries. Any of the CUDA set in
+        # target/release/ are symlinks left over from an earlier CUDA build
+        # (cargo's copy-dylibs only ever adds them) and do not belong in the
+        # cpu tarball; anything else a build did leave there is included.
+        for f in target/release/libonnxruntime_providers_*.so; do
+            [[ -e "$f" ]] || continue
+            lib="$(basename "$f")"
+            case "$lib" in *tensorrt*) continue ;; esac
+            if [[ " ${EP_LIBS[*]} " == *" $lib "* ]]; then
+                say "$lib in target/release/ is left over from a CUDA build — not staged in the cpu tarball"
+                continue
+            fi
+            candidates+=("$lib")
+        done
+    else
+        candidates=("${EP_LIBS[@]}")
+    fi
+    for lib in ${candidates[@]+"${candidates[@]}"}; do
+        if [[ -e "target/release/$lib" ]]; then
+            cp -L "target/release/$lib" "$STAGE/"
+            staged+=("$lib ($(du -h "$STAGE/$lib" | cut -f1))")
+        fi
+    done
+    if (( ${#staged[@]} )); then
+        say "ONNX Runtime provider libraries staged: ${staged[*]}"
+    else
+        say "no ONNX Runtime provider libraries in target/release/ — none staged"
+    fi
+}
+
+assert_staging() {
+    local lib
+    for lib in "${EP_LIBS[@]}"; do
+        if [[ -e "$STAGE/$lib" && ( ! -f "$STAGE/$lib" || -L "$STAGE/$lib" ) ]]; then
+            die "staged $lib is not a regular file — the tarball must carry the library itself"
+        fi
+    done
+    if (( ! CPU )); then
+        for lib in "${EP_LIBS[@]}"; do
+            [[ -f "$STAGE/$lib" ]] \
+                || die "CUDA release: $lib is missing from $STAGE — a CUDA build (scripts/build-release without --cpu) leaves it in target/release/; a target/release/ from a --cpu build has none, and the real run rebuilds before staging"
+        done
+    fi
+}
+
+stage_package() {
+    rm -rf dist/stage
+    mkdir -p "$STAGE/docs"
+    cp target/release/rustsight "$STAGE/"
+    cp LICENSE NOTICE README.md "$STAGE/"
+    cp docs/reference.md "$STAGE/docs/"
+    stage_ep_libs
+    assert_staging
+    say "staging dir $STAGE:"
+    (cd "$STAGE" && find . \( -type f -o -type l \) | sort | xargs ls -ld) | sed 's/^/    /'
+}
 
 if (( DRY_RUN )); then
     say "dry run — plan:"
     echo "  build:    scripts/build-release$(if (( CPU )); then printf ' --cpu'; fi) ($BUILD_LABEL)"
-    echo "  package:  $ASSET + $CHECKSUM (binary, LICENSE, NOTICE, README.md, docs/reference.md)"
-    echo "  tag:      $TAG (annotated, pushed)"
-    echo "  release:  gh release create $TAG --title 'rustsight $TAG' --verify-tag --latest$( \
-        if [[ -n "$NOTES_FILE" ]]; then printf ' --notes-file %s' "$NOTES_FILE"; else printf ' --generate-notes'; fi)$( \
-        if (( DRAFT )); then printf ' --draft'; fi) $ASSET $CHECKSUM"
+    echo "  package:  $ASSET + $CHECKSUM (binary, LICENSE, NOTICE, README.md, docs/reference.md$( \
+        if (( ! CPU )); then printf ', libonnxruntime_providers_{cuda,shared}.so'; fi))"
+    if (( ADD_TO_RELEASE )); then
+        echo "  tag:      $TAG (already on HEAD; nothing to push)"
+        echo "  release:  gh release upload $TAG $ASSET $CHECKSUM (adds the $FLAVOR flavor to the existing release)"
+    else
+        echo "  tag:      $TAG (annotated, pushed)"
+        echo "  release:  gh release create $TAG --title 'rustsight $TAG' --verify-tag --latest$( \
+            if [[ -n "$NOTES_FILE" ]]; then printf ' --notes-file %s' "$NOTES_FILE"; else printf ' --generate-notes'; fi)$( \
+            if (( DRAFT )); then printf ' --draft'; fi) $ASSET $CHECKSUM"
+    fi
+    if [[ -f target/release/rustsight ]]; then
+        say "dry run: staging from the existing target/release/ build (a real release builds first)"
+        stage_package
+    else
+        say "dry run: no build in target/release/ — the package is staged and asserted after the build"
+    fi
     exit 0
 fi
 
@@ -129,12 +231,7 @@ BIN_VER="$(target/release/rustsight --version)"
 say "binary: $BIN_VER"
 
 say "packaging $ASSET"
-rm -rf dist/stage
-STAGE="dist/stage/$NAME"
-mkdir -p "$STAGE/docs"
-cp target/release/rustsight "$STAGE/"
-cp LICENSE NOTICE README.md "$STAGE/"
-cp docs/reference.md "$STAGE/docs/"
+stage_package
 tar -czf "$ASSET" -C dist/stage "$NAME"
 ( cd dist && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256" )
 say "asset: $(du -h "$ASSET" | cut -f1) $ASSET"
@@ -149,6 +246,13 @@ else
     git tag -a "$TAG" -m "rustsight $TAG"
 fi
 git push origin "refs/tags/$TAG"
+
+if (( ADD_TO_RELEASE )); then
+    say "uploading the $FLAVOR assets to release $TAG"
+    gh release upload "$TAG" --repo "$REPO" "$ASSET" "$CHECKSUM"
+    say "done: https://github.com/$REPO/releases/tag/$TAG"
+    exit 0
+fi
 
 NOTES_ARGS=()
 if [[ -n "$NOTES_FILE" ]]; then

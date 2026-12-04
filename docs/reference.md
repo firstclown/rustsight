@@ -57,12 +57,19 @@ trait (`search_semantic`).
 ## Build
     cargo build                 # debug (workspace)
     scripts/build-release       # release binary with the local ONNX models
-                                 # (CUDA; --cpu for CPU-only) — required for
-                                 # RUSTSIGHT_RERANK=local and
-                                 # RUSTSIGHT_EMBED=local. A plain
-                                 # `cargo build --release` omits both;
-                                 # `GET /version` reports what a binary has
-                                 # (`features.local_embeddings`).
+                                  # (CUDA; --cpu for CPU-only) — required for
+                                  # RUSTSIGHT_RERANK=local and
+                                  # RUSTSIGHT_EMBED=local. A plain
+                                  # `cargo build --release` omits both;
+                                  # `GET /version` reports what a binary has
+                                  # (`features.local_embeddings`). The CUDA
+                                  # build also leaves ONNX Runtime's CUDA
+                                  # provider libraries beside the binary in
+                                  # target/release/ — they must travel with
+                                  # it (see "GPU (CUDA) acceleration")
+    scripts/release vX.Y.Z      # release tarball (CUDA build by default,
+                                  # --cpu for CPU-only); ships the binary with
+                                  # the provider libraries beside it
     cargo test
 
 ## Configuration (non-mock mode)
@@ -333,7 +340,11 @@ Three reranker backends:
       cargo build --release -p rustsight-cli --features onnx-rerank          # CPU
       cargo build --release -p rustsight-cli --features onnx-rerank-cuda    # + NVIDIA GPU
 
-  The model is downloaded from HuggingFace on first use into
+   The CUDA build also needs ONNX Runtime's CUDA provider libraries beside
+   the binary at run time, found from the path used to start it (see "GPU
+   (CUDA) acceleration").
+
+   The model is downloaded from HuggingFace on first use into
   `~/.rustsight/models/` and cached; the cache is marked complete only after
   every file landed, so later starts use it with no network access (offline
   hosts work), and `RUSTSIGHT_RERANK_MODEL_SHA256` can pin the downloaded
@@ -350,7 +361,7 @@ Three reranker backends:
 ### GPU (CUDA) acceleration
 
 `RUSTSIGHT_RERANK_DEVICE=cuda` (or `auto`, the default, when the CUDA stack
-is present) runs the reranker on the GPU. Two things to know:
+is present) runs the reranker on the GPU. Three things to know:
 
 - int8-quantized models have no CUDA kernels for their `MatMulInteger` ops,
   so the CUDA path automatically uses the fp16 export instead (tensor
@@ -366,6 +377,40 @@ is present) runs the reranker on the GPU. Two things to know:
   The CUDA 13 runtime libs can come from a system CUDA toolkit install or
   from NVIDIA's redistributable archives on `LD_LIBRARY_PATH`; the NVIDIA
   driver must already be installed. Roughly 1.5 GB of extra VRAM is used.
+- The CUDA build also needs ONNX Runtime's CUDA execution provider itself:
+  two shared libraries that ship beside the binary,
+  `libonnxruntime_providers_cuda.so` (~116 MB) and
+  `libonnxruntime_providers_shared.so`. ONNX Runtime looks for them in **the
+  directory of the path used to start the program**: `./rustsight` and
+  `/opt/rustsight/rustsight` look in their own directory, a start through a
+  symlink such as `~/.local/bin/rustsight` looks in `~/.local/bin`, and a
+  bare `rustsight` found on `PATH` looks in the current working directory —
+  never on `LD_LIBRARY_PATH` or the system library path. When either is missing it
+  runs the model on CPU with no error and no log line. So before creating a
+  CUDA session rustsight has ONNX Runtime load the provider exactly the way
+  the session would, and refuses CUDA unless that succeeds — which makes the
+  startup line true either way:
+
+  - `cuda` fails naming the file ONNX Runtime looked for. If the libraries
+    sit beside the real binary but the process was started through a symlink
+    or found on `PATH`, the error says so and names the start path that
+    works.
+  - `auto` prints `CUDA execution provider library not found next to the
+    executable (expected <path>) — reranker running on CPU` and continues
+    on CPU.
+
+  The release tarball carries both files: extract the whole archive, keep
+  the three files together, and start the binary by a path in that
+  directory. To put it on `PATH`, use a wrapper script
+  (`exec /opt/rustsight/rustsight "$@"`) rather than a symlink.
+  `scripts/build-release` leaves them next to the binary in
+  `target/release/` as symlinks into `~/.cache/ort.pyke.io/`, so copying
+  the binary alone out of a build tree reproduces the same trap. Release
+  assets are named for their flavor:
+  `…-unknown-linux-gnu-cuda.tar.gz` ships the libraries, and
+  `…-cpu.tar.gz` is the CPU-only binary with no CUDA code at all
+  (`device=cuda` is refused there). v0.1.1 and earlier shipped the CUDA
+  binary without the libraries.
 
 ### Latency added to recall
 
@@ -425,9 +470,10 @@ to be re-retained rather than copied.
 `RUSTSIGHT_EMBED_DEVICE` defaults to `cpu` — deliberately unlike the
 reranker's `auto`: the model is small enough that the GPU is better spent
 on reranking, and a Hindsight deployment's CPU numbers transfer. `cuda`
-needs the `onnx-rerank-cuda` build and the same CUDA stack as the
-reranker; `auto` picks CUDA when that stack resolves. Every setting is
-read at startup; a bad value is a startup error.
+needs the `onnx-rerank-cuda` build and the same CUDA stack and provider
+libraries as the reranker; `auto` picks CUDA when both resolve (and says
+so on stderr when the provider libraries are what is missing). Every
+setting is read at startup; a bad value is a startup error.
 
 One thing a Hindsight deployer should know: switching a bank between
 `local` and an API model changes the embedding space, so memories retained

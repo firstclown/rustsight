@@ -146,24 +146,16 @@ impl OrtRerank {
     /// CPU); CUDA runs use the fp16 default. An explicit
     /// `RUSTSIGHT_RERANK_MODEL_FILE` or a pre-placed local model is always
     /// respected as-is. `auto` picks CUDA when this binary was built with
-    /// `onnx-rerank-cuda` and the CUDA runtime stack resolves (probed by
-    /// dlopen, because ONNX Runtime silently falls back to CPU when
-    /// provider libraries are missing), otherwise CPU.
+    /// `onnx-rerank-cuda`, the CUDA runtime stack resolves, and ONNX
+    /// Runtime can load its CUDA provider libraries from the start path's
+    /// directory (see [`resolve_device`]; without the last check a CUDA
+    /// build whose libraries went missing quietly runs on CPU), otherwise
+    /// CPU.
     pub async fn load(spec: OrtRerankSpec) -> std::result::Result<Self, String> {
         let env = ort_env()?;
         let mut spec = spec;
 
-        let want_cuda = match spec.device {
-            RerankDevice::Cpu => false,
-            RerankDevice::Cuda => {
-                ensure_cuda_feature()?;
-                if !cuda_stack_available() {
-                    return Err(cuda_missing_msg("RUSTSIGHT_RERANK_DEVICE"));
-                }
-                true
-            }
-            RerankDevice::Auto => cuda_stack_available(),
-        };
+        let want_cuda = resolve_device(env, spec.device, "RUSTSIGHT_RERANK_DEVICE", "reranker")?;
 
         let target_file = cuda_paired_repo_file(&spec.repo_file);
         let target_repo = cuda_paired_repo(&spec.repo);
@@ -349,10 +341,6 @@ pub(crate) fn cuda_missing_msg(var: &str) -> String {
     )
 }
 
-fn ensure_cuda_feature() -> std::result::Result<(), String> {
-    ensure_cuda_feature_for("RUSTSIGHT_RERANK_DEVICE")
-}
-
 /// The feature gate for `var=cuda`: a CPU-only build refuses CUDA loudly
 /// instead of quietly running on CPU.
 pub(crate) fn ensure_cuda_feature_for(var: &str) -> std::result::Result<(), String> {
@@ -402,6 +390,187 @@ pub(crate) fn cuda_stack_available() -> bool {
     false
 }
 
+/// The two shared libraries ONNX Runtime loads for a CUDA session, in the
+/// order it loads them: the shared provider bridge first, then the CUDA
+/// provider itself. (The TensorRT providers are not needed.) They are looked
+/// up in the directory of the path used to start the program — never on
+/// `LD_LIBRARY_PATH`; see [`cuda_provider_loads`] for what that means for
+/// symlinks and `PATH` — and `cargo` leaves them in `target/release/` as
+/// symlinks into `~/.cache/ort.pyke.io/`, which is why `scripts/release`
+/// copies them dereferenced into the tarball. They are only named here, for
+/// messages: loading them is ONNX Runtime's job.
+#[cfg(any(feature = "onnx-rerank-cuda", test))]
+const EP_SHARED_LIB: &str = if cfg!(windows) {
+    "onnxruntime_providers_shared.dll"
+} else {
+    "libonnxruntime_providers_shared.so"
+};
+#[cfg(any(feature = "onnx-rerank-cuda", test))]
+const EP_CUDA_LIB: &str = if cfg!(windows) {
+    "onnxruntime_providers_cuda.dll"
+} else {
+    "libonnxruntime_providers_cuda.so"
+};
+
+/// Has ONNX Runtime load its CUDA execution provider the way a CUDA session
+/// does: by registering the EP on a throwaway session builder with
+/// `error_on_failure`, the only form in which the runtime reports a provider
+/// library it could not load (`ort` otherwise turns that failure into a
+/// tracing event and the session silently runs on CPU). ONNX Runtime
+/// initializes the provider host and runs the libraries' constructors
+/// itself, and keeps them mapped once loaded, so the real session's
+/// registration only bumps a refcount. This cannot be imitated with a bare
+/// `dlopen` of `EP_CUDA_LIB`: its static initializers call into the host
+/// through `Provider_GetHost`, which is undefined outside that sequence —
+/// the process aborts.
+///
+/// Where it looks: in the directory of the *path used to start the program*
+/// (`dladdr` on its own code), not next to the real file — `./rustsight`
+/// and `/opt/rustsight/rustsight` find libraries in their own directory, a
+/// start through `~/.local/bin/rustsight` (a symlink) looks in
+/// `~/.local/bin`, and a bare `rustsight` from `PATH` looks in the current
+/// working directory. The pinned runtime offers no override, so the error
+/// explains the mismatch when the libraries sit beside the real binary
+/// ([`misplaced_ep_libs`]).
+#[cfg(feature = "onnx-rerank-cuda")]
+fn cuda_provider_loads(env: &ort::environment::Environment) -> std::result::Result<(), String> {
+    let misplaced = ep_libs_beside_real_binary();
+    ort::session::Session::builder(env)
+        .map_err(|e| format!("session builder failed: {e}"))?
+        .with_execution_providers([ort::ep::cuda::CUDA::default().build().error_on_failure()])
+        .map(|_| ())
+        .map_err(|e| {
+            misplaced_ep_libs(
+                &describe_ep_load_failure(&e.to_string()),
+                misplaced.as_deref(),
+            )
+        })
+}
+
+/// The directory of the real executable (via `/proc/self/exe`) when both
+/// provider libraries sit in it.
+#[cfg(feature = "onnx-rerank-cuda")]
+fn ep_libs_beside_real_binary() -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    [EP_SHARED_LIB, EP_CUDA_LIB]
+        .iter()
+        .all(|lib| dir.join(lib).is_file())
+        .then_some(dir)
+}
+
+/// ONNX Runtime did not find a provider library, yet both sit in `real_dir`
+/// beside the real binary: the program was started through another path
+/// (a symlink, a bare `PATH` lookup), and ONNX Runtime looked next to *that*.
+/// Says so, and names the start path that works.
+#[cfg(any(feature = "onnx-rerank-cuda", test))]
+fn misplaced_ep_libs(why: &str, real_dir: Option<&Path>) -> String {
+    match real_dir {
+        Some(dir) if why.starts_with("CUDA execution provider library not found") => format!(
+            "{why}; they are beside the real binary in {}, but ONNX Runtime looks for them next \
+             to the path used to start the program — not where a symlink points, and a bare \
+             PATH lookup only reaches the current directory — so start it as {}/rustsight, or \
+             through a wrapper script that does",
+            dir.display(),
+            dir.display()
+        ),
+        _ => why.to_string(),
+    }
+}
+
+/// Turns ONNX Runtime's provider-library error — "Failed to load library
+/// `<path>` with error: `<reason>`" — into a line naming the file. A missing
+/// library is reported as such; when the loader's complaint is about
+/// something else (a dependency, a broken file), the reason is kept verbatim
+/// so the culprit is not mistaken for the provider library itself.
+#[cfg(any(feature = "onnx-rerank-cuda", test))]
+fn describe_ep_load_failure(err: &str) -> String {
+    const HEAD: &str = "Failed to load library ";
+    const MID: &str = " with error: ";
+    let Some(start) = err.find(HEAD) else {
+        return format!("ONNX Runtime could not register its CUDA execution provider: {err}");
+    };
+    let rest = &err[start + HEAD.len()..];
+    let (path, reason) = match rest.find(MID) {
+        Some(i) => (&rest[..i], rest[i + MID.len()..].trim()),
+        None => (rest, ""),
+    };
+    // ONNX Runtime spells the path `<exe dir>/./<library>`; show it without the `.`.
+    let clean: PathBuf = Path::new(path).components().collect();
+    let not_found = reason.contains("No such file or directory") || reason.contains("not be found");
+    if not_found && reason.starts_with(path) {
+        format!(
+            "CUDA execution provider library not found next to the executable (expected {})",
+            clean.display()
+        )
+    } else {
+        format!(
+            "CUDA execution provider library {} is present but failed to load ({reason})",
+            clean.display()
+        )
+    }
+}
+
+/// Resolves a device setting into "run on CUDA?", probing everything a CUDA
+/// session needs in this process: the build feature, the CUDA runtime stack,
+/// and ONNX Runtime's provider libraries in the start path's directory. `cuda`
+/// fails with an error naming what is missing; `auto` falls back to CPU —
+/// quietly for a missing NVIDIA stack, and with a line on stderr (`label`
+/// names the model) when the provider libraries are the reason, since that
+/// is a CUDA build that merely lost (or cannot find) its libraries.
+pub(crate) fn resolve_device(
+    env: &ort::environment::Environment,
+    device: RerankDevice,
+    var: &str,
+    label: &str,
+) -> std::result::Result<bool, String> {
+    Ok(match device {
+        RerankDevice::Cpu => false,
+        RerankDevice::Cuda => {
+            ensure_cuda_feature_for(var)?;
+            if !cuda_stack_available() {
+                return Err(cuda_missing_msg(var));
+            }
+            #[cfg(feature = "onnx-rerank-cuda")]
+            cuda_provider_loads(env).map_err(|why| cuda_ep_missing_msg(var, &why))?;
+            true
+        }
+        RerankDevice::Auto => cuda_for_auto(env, label),
+    })
+}
+
+#[cfg(feature = "onnx-rerank-cuda")]
+fn cuda_for_auto(env: &ort::environment::Environment, label: &str) -> bool {
+    if !cuda_stack_available() {
+        return false;
+    }
+    match cuda_provider_loads(env) {
+        Ok(()) => true,
+        Err(why) => {
+            eprintln!("rustsight: {why} — {label} running on CPU");
+            false
+        }
+    }
+}
+
+#[cfg(not(feature = "onnx-rerank-cuda"))]
+fn cuda_for_auto(_env: &ort::environment::Environment, _label: &str) -> bool {
+    false
+}
+
+/// Startup error for `var=cuda` when ONNX Runtime could not load its CUDA
+/// provider libraries; `why` comes from `describe_ep_load_failure` and names
+/// the file it looked for.
+#[cfg(any(feature = "onnx-rerank-cuda", test))]
+pub(crate) fn cuda_ep_missing_msg(var: &str, why: &str) -> String {
+    format!(
+        "{var}=cuda but {why}; the CUDA build ships {EP_SHARED_LIB} and {EP_CUDA_LIB} beside \
+         the binary and ONNX Runtime looks for them in the directory of the path used to start \
+         it — extract the whole tarball, keep the three files together and start the binary by \
+         a path in that directory (./rustsight or a wrapper script, not a bare PATH lookup); \
+         see \"GPU (CUDA) acceleration\" in docs/reference.md"
+    )
+}
+
 /// Truncation at `max_len` tokens, special tokens included — matching
 /// sentence-transformers' `max_seq_length`.
 pub(crate) fn truncation_params(max_len: usize) -> TruncationParams {
@@ -439,6 +608,9 @@ pub(crate) enum EpPreference {
 
 /// Opens `model_path` as a session on `pref`; `label` names the model in
 /// errors and the startup line ("rustsight: reranker running on CPU").
+/// A CUDA session is only announced once ONNX Runtime accepted the
+/// provider: `ort` swallows a failed registration into a tracing event by
+/// default, which is the other half of "running on CUDA" over a CPU session.
 pub(crate) fn session_on(
     env: &ort::environment::Environment,
     model_path: &Path,
@@ -451,7 +623,9 @@ pub(crate) fn session_on(
     {
         if pref == EpPreference::CudaRequired {
             let session = build()?
-                .with_execution_providers([ort::ep::cuda::CUDA::default().build()])
+                .with_execution_providers([ort::ep::cuda::CUDA::default()
+                    .build()
+                    .error_on_failure()])
                 .map_err(|e| format!("CUDA execution provider registration failed: {e}"))?
                 .commit_from_file(model_path)
                 .map_err(|e| {
@@ -467,7 +641,7 @@ pub(crate) fn session_on(
     #[cfg(not(feature = "onnx-rerank-cuda"))]
     {
         if pref == EpPreference::CudaRequired {
-            ensure_cuda_feature()?;
+            ensure_cuda_feature_for("RUSTSIGHT_RERANK_DEVICE")?;
         }
     }
     let session = build()?
@@ -1030,6 +1204,163 @@ mod tests {
             cuda_paired_repo("onnx-community/bge-reranker-v2-m3-ONNX"),
             "onnx-community/bge-reranker-v2-m3-ONNX"
         );
+    }
+
+    /// ONNX Runtime 1.31's error, verbatim bar the directory, when nothing
+    /// named `libonnxruntime_providers_shared.so` sits beside the executable
+    /// (recorded from a registration with `error_on_failure`).
+    const ORT_MISSING_SHARED: &str = "/home/runner/work/ort-artifacts/ort-artifacts/onnxruntime/onnxruntime/core/session/provider_bridge_ort.cc:2043 Provider &onnxruntime::ProviderLibrary::Get() [ONNXRuntimeError] : 1 : FAIL : Failed to load library /opt/rustsight/./libonnxruntime_providers_shared.so with error: /opt/rustsight/./libonnxruntime_providers_shared.so: cannot open shared object file: No such file or directory";
+    const ORT_MISSING_CULPRIT_IS_A_DEPENDENCY: &str = "FAIL : Failed to load library /opt/rustsight/./libonnxruntime_providers_cuda.so with error: libcudart.so.13: cannot open shared object file: No such file or directory";
+    const ORT_BROKEN_FILE: &str = "FAIL : Failed to load library /opt/rustsight/./libonnxruntime_providers_cuda.so with error: /opt/rustsight/./libonnxruntime_providers_cuda.so: file too short";
+
+    #[test]
+    fn ep_load_failure_names_the_missing_library() {
+        // the `/./` ONNX Runtime spells the path with is not echoed
+        assert_eq!(
+            describe_ep_load_failure(ORT_MISSING_SHARED),
+            "CUDA execution provider library not found next to the executable (expected \
+             /opt/rustsight/libonnxruntime_providers_shared.so)"
+        );
+        // the CPU setting never gets that far
+        assert_eq!(
+            resolve_device(ort_env().unwrap(), RerankDevice::Cpu, "X", "reranker"),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn ep_load_failure_keeps_a_reason_that_is_not_about_the_library_itself() {
+        // present, but one of its CUDA dependencies is not: say which
+        assert_eq!(
+            describe_ep_load_failure(ORT_MISSING_CULPRIT_IS_A_DEPENDENCY),
+            "CUDA execution provider library /opt/rustsight/libonnxruntime_providers_cuda.so is \
+             present but failed to load (libcudart.so.13: cannot open shared object file: No \
+             such file or directory)"
+        );
+        assert_eq!(
+            describe_ep_load_failure(ORT_BROKEN_FILE),
+            "CUDA execution provider library /opt/rustsight/libonnxruntime_providers_cuda.so is \
+             present but failed to load (/opt/rustsight/./libonnxruntime_providers_cuda.so: file \
+             too short)"
+        );
+        // not a provider-library error at all: keep ONNX Runtime's words
+        assert_eq!(
+            describe_ep_load_failure("some other failure"),
+            "ONNX Runtime could not register its CUDA execution provider: some other failure"
+        );
+    }
+
+    #[test]
+    fn misplaced_libraries_are_explained_only_when_they_are_the_problem() {
+        let not_found =
+            "CUDA execution provider library not found next to the executable (expected \
+             /libonnxruntime_providers_shared.so)";
+        // started via PATH/symlink while the libraries sit beside the real binary
+        let why = misplaced_ep_libs(not_found, Some(Path::new("/opt/rustsight")));
+        assert!(why.starts_with(not_found), "{why}");
+        assert!(
+            why.contains(
+                "they are beside the real binary in /opt/rustsight, but ONNX Runtime \
+                          looks for them next to the path used to start the program"
+            ),
+            "{why}"
+        );
+        assert!(
+            why.contains("start it as /opt/rustsight/rustsight"),
+            "{why}"
+        );
+        assert!(why.contains("wrapper script"), "{why}");
+        // nothing beside the real binary either: ORT's finding stands alone
+        assert_eq!(misplaced_ep_libs(not_found, None), not_found);
+        // a different failure is not blamed on the start path
+        let broken = "CUDA execution provider library /opt/rustsight/./x.so is present but failed to load (file too short)";
+        assert_eq!(
+            misplaced_ep_libs(broken, Some(Path::new("/opt/rustsight"))),
+            broken
+        );
+    }
+
+    #[test]
+    fn cuda_ep_missing_message_names_the_setting_and_the_files() {
+        let msg = cuda_ep_missing_msg(
+            "RUSTSIGHT_EMBED_DEVICE",
+            "CUDA execution provider library not found next to the executable (expected \
+             /opt/rustsight/libonnxruntime_providers_cuda.so)",
+        );
+        assert!(msg.starts_with(
+            "RUSTSIGHT_EMBED_DEVICE=cuda but CUDA execution provider library not found"
+        ));
+        for needle in [
+            "/opt/rustsight/libonnxruntime_providers_cuda.so",
+            "libonnxruntime_providers_shared.so",
+            "docs/reference.md",
+        ] {
+            assert!(msg.contains(needle), "{msg} lacks {needle}");
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "onnx-rerank-cuda"))]
+    fn cuda_setting_is_refused_before_any_probe_without_the_cuda_build() {
+        let env = ort_env().unwrap();
+        let err = resolve_device(
+            env,
+            RerankDevice::Cuda,
+            "RUSTSIGHT_RERANK_DEVICE",
+            "reranker",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("built without the `onnx-rerank-cuda` feature"),
+            "{err}"
+        );
+        assert_eq!(
+            resolve_device(env, RerankDevice::Auto, "X", "reranker"),
+            Ok(false)
+        );
+    }
+
+    /// The probe through ONNX Runtime itself. cargo's `copy-dylibs` puts the
+    /// CUDA provider libraries beside every test binary of an
+    /// `onnx-rerank-cuda` build, so there the registration must succeed on a
+    /// host with the CUDA stack; where they are absent it must name the one
+    /// ONNX Runtime looked for.
+    #[test]
+    #[cfg(feature = "onnx-rerank-cuda")]
+    fn cuda_provider_registration_follows_the_libraries_beside_the_binary() {
+        if !cuda_stack_available() {
+            eprintln!("no CUDA runtime stack on this host; skipping");
+            return;
+        }
+        let env = ort_env().unwrap();
+        let beside = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let has_libs = [EP_SHARED_LIB, EP_CUDA_LIB]
+            .iter()
+            .all(|lib| beside.join(lib).is_file());
+        match cuda_provider_loads(env) {
+            Ok(()) => assert!(
+                has_libs,
+                "registration succeeded without the libraries in {}",
+                beside.display()
+            ),
+            Err(why) => {
+                assert!(
+                    !has_libs,
+                    "registration failed although the libraries are in {}: {why}",
+                    beside.display()
+                );
+                assert!(
+                    why.starts_with(
+                        "CUDA execution provider library not found next to the executable"
+                    ),
+                    "{why}"
+                );
+            }
+        }
     }
 
     /// End-to-end check with the real model. Downloads ~544 MB (int8) on a

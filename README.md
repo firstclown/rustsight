@@ -100,14 +100,45 @@ LongMemEval run has been published yet.
 
 Grab a prebuilt Linux x86-64 binary from the
 [releases page](https://github.com/firstclown/rustsight/releases) — it ships
-with the local reranker (CUDA when an NVIDIA stack is present, CPU
-otherwise) — or build from source with a recent stable Rust toolchain:
+with the local reranker — or build from source with a recent stable Rust
+toolchain:
 
 ```bash
 git clone https://github.com/firstclown/rustsight.git
 cd rustsight
 cargo build --release          # binary at target/release/rustsight
 ```
+
+<details>
+<summary>Prebuilt binaries: which asset, and what must stay together</summary>
+
+Every release carries two assets: `rustsight-<ver>-x86_64-unknown-linux-gnu-cuda.tar.gz`
+(the reranker runs on an NVIDIA GPU when `RUSTSIGHT_RERANK_DEVICE` is `cuda`
+or `auto`, CPU otherwise) and `rustsight-<ver>-x86_64-unknown-linux-gnu-cpu.tar.gz`
+(CPU-only, much smaller). Each holds the binary, `LICENSE`, `NOTICE`,
+`README.md` and `docs/reference.md`, with a `.sha256` sidecar beside it
+(`sha256sum -c rustsight-<ver>-…-cuda.tar.gz.sha256`).
+
+The CUDA tarball also carries ONNX Runtime's CUDA execution provider,
+`libonnxruntime_providers_cuda.so` and `libonnxruntime_providers_shared.so`.
+ONNX Runtime looks for them in the directory of the path used to start the
+program, so extract the whole archive, keep the three files together, and
+start the binary as `./rustsight` or `/opt/rustsight/rustsight` — not
+through a symlink or a bare `rustsight` from `PATH`, which look in the
+symlink's directory and in the current directory. To put it on `PATH`, use a
+wrapper script that `exec`s the real path. Putting the libraries on
+`LD_LIBRARY_PATH` does not help. At run time the CUDA build also needs the NVIDIA driver and the CUDA 13
+runtime libraries (`libcudart.so.13`, `libcublas.so.13`, `libcublasLt.so.13`,
+`libcurand.so.10` — a CUDA toolkit install, or NVIDIA's redistributable
+archives on `LD_LIBRARY_PATH`). When ONNX Runtime cannot load the provider,
+the CUDA build says so: `RUSTSIGHT_RERANK_DEVICE=cuda` refuses to start and
+names the file it looked for, and `auto` prints `CUDA execution provider
+library not found next to the executable — reranker running on CPU` and runs
+on CPU. (v0.1.1 and earlier tarballs omitted the libraries and silently ran
+on CPU while printing "running on CUDA"; upgrade.) Details in "GPU (CUDA)
+acceleration" in [docs/reference.md](docs/reference.md).
+
+</details>
 
 Try it offline with mock providers. This needs no API key:
 
@@ -150,6 +181,11 @@ export RUSTSIGHT_RERANK=local
 export RUSTSIGHT_RERANK_URL=https://api.jina.ai/v1/rerank
 export RUSTSIGHT_RERANK_API_KEY=...
 ```
+
+The CUDA build leaves ONNX Runtime's CUDA provider libraries beside the
+binary in `target/release/` (`libonnxruntime_providers_{cuda,shared}.so`);
+if you copy the binary anywhere, copy those too — the same rule as for the
+release tarball, see "Prebuilt binaries" above.
 
 On a laptop RTX 3050 Ti, the local reranker adds about 0.3 s to a 50-candidate
 recall on CUDA, or about 1.8 s on CPU.

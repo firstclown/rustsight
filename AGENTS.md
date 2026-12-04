@@ -23,7 +23,11 @@ scripts/build-release                 # release binary WITH the local ONNX
                                        # start under RUSTSIGHT_RERANK=local
 scripts/release v0.1.0                # gh-based release flow (RS-12): gates
                                        # -> build-release -> tarball -> tag
-                                       # -> GitHub release. Flags: --cpu,
+                                       # -> GitHub release. The tarball carries
+                                       # ONNX Runtime's CUDA provider libraries
+                                       # beside the binary (a CUDA build without
+                                       # them runs on CPU), and its name ends in
+                                       # -cuda or -cpu. Flags: --cpu,
                                        # --skip-gates, --notes-file=FILE,
                                        # --draft, --dry-run
 cargo test                               # all tests; fully offline, mock providers, no API key needed

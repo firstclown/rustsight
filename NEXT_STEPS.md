@@ -854,7 +854,17 @@ Small quality items that keep getting deferred; do them opportunistically.
 - **Release flow (done):** `scripts/release vX.Y.Z` — the manual gh-based
   flow (gates -> build-release -> Linux tarball + sha256 -> annotated tag ->
   `gh release create`). The CI job above would automate these same steps on
-  tag push; until then releases are cut by running the script.
+  tag push; until then releases are cut by running the script. v0.1.2: the
+  tarball is self-contained — the CUDA build ships ONNX Runtime's CUDA
+  execution provider beside the binary (`libonnxruntime_providers_{cuda,
+  shared}.so`, dereferenced from ort's symlinks in `target/release/`),
+  assets are named for their flavor (`…-unknown-linux-gnu-cuda.tar.gz` /
+  `-cpu.tar.gz`), `--dry-run` stages and asserts the package from the
+  existing build, and the engine refuses to announce CUDA unless ONNX
+  Runtime can actually load its CUDA provider (which it looks for in the
+  directory of the start path — a symlink or bare `PATH` lookup does not
+  find it; the error says so). v0.1.1 ran the reranker on CPU while printing
+  "running on CUDA".
 - **Publish prep (S):** crate metadata/descriptions (mostly present), `cargo
   package` dry-run for `rustsight-core`, doc examples on `Engine` methods.
 
